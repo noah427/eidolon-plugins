@@ -1,0 +1,65 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Notebook-like fixture</title>
+<style>
+  body { font: 16px monospace; margin: 2rem; }
+  .cell { border: 1px solid #888; margin: .6rem 0; }
+  .cm-content { min-height: 2.2em; padding: .4em; white-space: pre-wrap; outline: none; }
+  .output { border-top: 1px dashed #aaa; padding: .4em; color: #333; }
+  input { width: 20em; }
+</style>
+<!--
+  A fixture shaped like a notebook: a filename beside two cell editors and an
+  output. Each cell is a contenteditable with CodeMirror's role and labels. A
+  keydown listener mimics the parts of a cell editor a caller needs to see:
+  typing sets edit mode, Escape leaves it, Ctrl+Enter runs the cell. It reacts
+  to the event, so a synthetic key that never arrives shows up as a stale mode.
+-->
+<label for="filename">Notebook name</label>
+<input id="filename" aria-label="Notebook name" value="hw1.ipynb">
+
+<div id="cells" role="group" aria-label="Notebook cells">
+<div class="cell" id="wrap1">
+  <div class="cm-content" id="cell1" contenteditable="true" role="textbox"
+       aria-multiline="true" aria-label="Cell 1 code">print(1)</div>
+  <div class="output" id="out1" role="status" aria-label="Cell 1 output">1</div>
+</div>
+
+<div class="cell" id="wrap2" role="group" aria-label="Cell 2">
+  <div class="cm-content" id="cell2" contenteditable="true" role="textbox"
+       aria-multiline="true" aria-label="Cell 2 code">print(2)</div>
+  <div class="output" id="out2" role="status" aria-label="Cell 2 output">2</div>
+</div>
+
+</div>
+<button aria-label="Run cell">Run cell</button>
+
+<script>
+  window.__modes = { cell1: "command", cell2: "command" };
+  window.__runs = [];
+  window.__events = [];
+  ["cell1", "cell2"].forEach(function (id) {
+    var cell = document.getElementById(id);
+    cell.addEventListener("input", function () {
+      window.__modes[id] = "edit";
+    });
+    cell.addEventListener("keydown", function (e) {
+      window.__events.push({
+        where: id, key: e.key, code: e.code, keyCode: e.keyCode,
+        ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey,
+        trusted: e.isTrusted,
+      });
+      if (e.key === "Escape") {
+        e.preventDefault();
+        this.blur();
+        window.__modes[id] = "command";
+      }
+      if (e.key === "Enter" && e.ctrlKey) {
+        // A notebook's "run this cell" chord. Synthetic and untrusted; this
+        // fixture's handler accepts it so the dispatch path can be checked.
+        e.preventDefault();
+        window.__runs.push(id);
+      }
+    });
+  });
+</script>

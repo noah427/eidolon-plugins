@@ -2669,3 +2669,57 @@ fn an_acting_op_carries_the_tab_and_the_document_it_is_issued_for() {
         "{v}"
     );
 }
+
+#[test]
+fn a_key_carries_its_target_modifiers_and_focus_flag() {
+    let mut host = Host::start();
+    host.hello();
+    host.enabled(1, "https://example.com/a", 100.0);
+    host.wait_enabled();
+
+    let port = host.port;
+    let token = host.token.clone();
+    let caller = std::thread::spawn(move || {
+        request(
+            port,
+            "POST",
+            "/call",
+            Some(&token),
+            Some(
+                &json!({
+                    "method": "key",
+                    "args": {"tab_id": 7, "ref": "e1-abc123", "key": "Enter",
+                             "mods": ["ctrl"], "repeat": 2, "focus_first": true}
+                })
+                .to_string(),
+            ),
+        )
+    });
+    let cmd = host.command();
+    assert_eq!(cmd["op"], json!("key"), "{cmd}");
+    assert_eq!(cmd["args"]["ref"], json!("e1-abc123"), "{cmd}");
+    assert_eq!(cmd["args"]["key"], json!("Enter"), "{cmd}");
+    assert_eq!(cmd["args"]["mods"], json!(["ctrl"]), "{cmd}");
+    assert_eq!(cmd["args"]["repeat"], json!(2), "{cmd}");
+    assert_eq!(cmd["args"]["focus_first"], json!(true), "{cmd}");
+    let id = cmd["id"].as_u64().unwrap();
+    host.send(
+        json!({"v": 2, "type": "result", "id": id, "ok": true, "tab_id": 7,
+                     "generation": 1, "time_origin": 100.0, "nonce": "nonce-of-generation-1",
+                     "result": {"dispatched": true, "synthetic": true, "event_trusted": false,
+                                "keydown": 2, "keypress": 2, "keyup": 2,
+                                "default_prevented": true, "text_changed": false,
+                                "effect": "not_observed"}}),
+    );
+    let (_, body) = caller.join().unwrap();
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["ok"], json!(true), "{body}");
+    assert_eq!(v["result"]["synthetic"], json!(true), "{body}");
+    assert_eq!(v["result"]["event_trusted"], json!(false), "{body}");
+    assert_eq!(v["result"]["default_prevented"], json!(true), "{body}");
+    assert_eq!(v["result"]["text_changed"], json!(false), "{body}");
+    assert!(
+        !body.contains("\"value\""),
+        "a key receipt carries no page text: {body}"
+    );
+}

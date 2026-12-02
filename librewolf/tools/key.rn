@@ -1,0 +1,81 @@
+// `librewolf_key`: one key or chord, sent to a focused target of an enabled tab.
+// Every event is a constructed KeyboardEvent, and the answer says so.
+pub fn manifest() {
+    #{
+        name: "librewolf_key",
+        description: "Send one key or chord to a target in an enabled LibreWolf tab, then report what the dispatch can honestly witness. A ref from librewolf_structure names the target; without one the page's own focused element is used. With a ref, that element must already hold the focus unless focus_first is true. Key names are a single character (a, 7, ?), a punctuation name (period, comma, slash, bracketleft, minus, equal), or a named key (Return, Escape, Tab, Backspace, Delete, ArrowLeft, ArrowUp, ArrowRight, ArrowDown, Home, End, PageUp, PageDown, Space, F1-F12); mods are ctrl, shift, alt, meta (also cmd/super/win/logo) and altgr. Every event is synthetic: event_trusted is false, no person's keystroke is delivered, no separate modifier keydown/keyup is sent, and an editor that requires trusted input will ignore the key. default_prevented means a listener canceled the event, not that an editor accepted it. text_changed compares the target's own text before and after the dispatch when the target exposes text, and is null when it does not; it is not a promise that the key caused a change. No page text or field value is returned; read the result with librewolf_field_value. The tab must already be enabled by a person's click on the extension's toolbar button, and the request is refused rather than acted on if the document changed since the snapshot. It changes the page's state, which is why it is mutating.",
+        approval: "mutating",
+        input_schema: #{
+            "type": "object",
+            "properties": #{
+                "tab_id": #{
+                    "type": "integer",
+                    "description": "The id of an enabled tab, from librewolf_tabs or librewolf_status.",
+                },
+                "ref": #{
+                    "type": "string",
+                    "description": "A ref like e12-ab12cd34 from librewolf_structure for this tab, naming the target. Omitted, the page's focused element is the target. A ref from an earlier outline is refused rather than aimed at whatever element holds that index now.",
+                },
+                "key": #{
+                    "type": "string",
+                    "description": "The key: one character (a, 7, ?), a punctuation name (period, comma, slash, bracketleft, minus, equal), or a named key (Return, Escape, Tab, Backspace, Delete, ArrowLeft, ArrowUp, ArrowRight, ArrowDown, Home, End, PageUp, PageDown, Space, F1-F12).",
+                },
+                "mods": #{
+                    "type": "array",
+                    "items": #{"type": "string"},
+                    "description": "Modifiers held for the key: ctrl, shift, alt, meta (also cmd, super, win, logo) and altgr. Omitted, none. An unknown name is refused rather than dropped.",
+                },
+                "repeat": #{
+                    "type": "integer",
+                    "description": "How many times to press the key, 1 to 20. Default 1.",
+                },
+                "focus_first": #{
+                    "type": "boolean",
+                    "description": "Focus the named ref before sending if it is not already focused. Default false: a target that is not focused is refused, because the key would go elsewhere.",
+                },
+            },
+            "required": ["tab_id", "key"],
+        },
+    }
+}
+
+pub async fn call(input) {
+    call_service("key", input).await
+}
+// Everything below is the same in every librewolf_*.rn: upstream eidolon
+// compiles each tool file on its own, and a tool file is meant to be handed
+// over whole.
+
+// The bridge host (../service). LibreWolf starts it, not eidolon: the browser
+// runs it as its native messaging host, so there is no `eidolon plugins service
+// start librewolf` to name. Change the port here and the host's
+// EIDOLON_LIBREWOLF_PORT together.
+fn service() {
+    #{
+        name: "librewolf",
+        base_url: "http://127.0.0.1:8091",
+        token_file: "~/.config/eidolon/librewolf.token",
+        auth: #{ header: "Authorization", prefix: "Bearer " },
+        timeout_s: 180,
+    }
+}
+
+// POST {method, args} to /call; the answer is {ok, result} or {ok: false, error}.
+async fn call_service(method, args) {
+    let body = json::to_string(#{ "method": method, "args": args })?;
+    // A dial that fails means the browser is not running with the extension, or
+    // no profile has it loaded. There is no command that fixes that, so the
+    // answer names the one act that does instead of leaving a refusal to be read.
+    let sent = match eidolon::api_request(service(), "POST", "/call", Some(body)).await {
+        Ok(r) => r,
+        Err(e) => {
+            return Err(`the LibreWolf bridge is not answering on 127.0.0.1:8091 — LibreWolf must be running with the librewolf bridge extension connected, because the browser starts this host and eidolon cannot; see the plugin's README (Prerequisites). The dial failed with: ${e}`);
+        }
+    };
+    let reply = json::from_string(sent)?;
+    if reply.status != 200 {
+        return Err(`librewolf bridge answered ${reply.status}: ${reply.body}`);
+    }
+    let out = json::from_string(reply.body)?;
+    if out.ok { Ok(out.result) } else { Err(out.error) }
+}

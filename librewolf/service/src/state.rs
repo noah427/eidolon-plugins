@@ -1015,6 +1015,33 @@ impl Bridge {
                 }
             }
         }
+        // A selection is offsets and flags, never page text. Copied field by field so a
+        // shape the extension did not promise cannot arrive as an unbounded object.
+        if let Some(sel) = out.get("selection").and_then(Value::as_object) {
+            let mut clean = serde_json::Map::new();
+            if let Some(v) = sel.get("start").and_then(Value::as_u64) {
+                clean.insert("start".into(), json!(v));
+            }
+            if let Some(v) = sel.get("end").and_then(Value::as_u64) {
+                clean.insert("end".into(), json!(v));
+            }
+            if let Some(v) = sel.get("collapsed").and_then(Value::as_bool) {
+                clean.insert("collapsed".into(), json!(v));
+            }
+            if let Some(v) = sel.get("within").and_then(Value::as_bool) {
+                clean.insert("within".into(), json!(v));
+            }
+            if let Some(v) = sel.get("direction").and_then(Value::as_str) {
+                clean.insert("direction".into(), json!(v.chars().take(16).collect::<String>()));
+            }
+            if let Some(v) = sel.get("basis").and_then(Value::as_str) {
+                clean.insert("basis".into(), json!(v.chars().take(32).collect::<String>()));
+            }
+            result["selection"] = Value::Object(clean);
+        }
+        if let Some(v) = out.get("focused").and_then(Value::as_bool) {
+            result["focused"] = json!(v);
+        }
         Ok(result)
     }
 
@@ -1050,6 +1077,25 @@ impl Bridge {
             "type",
             args,
             json!({ "ref": args.get("ref").cloned().unwrap_or(Value::Null), "text": text }),
+        )
+        .await
+    }
+
+    /// A key or chord sent to a target. Every event is a constructed KeyboardEvent,
+    /// so the answer says `synthetic: true` and `event_trusted: false`; focusing is
+    /// explicit (`focus_first`) rather than implicit, because a chord sent to an
+    /// element the keyboard is not aimed at would land elsewhere.
+    pub async fn key(&self, args: &Value) -> Result<Value, String> {
+        self.act(
+            "key",
+            args,
+            json!({
+                "ref": args.get("ref").cloned().unwrap_or(Value::Null),
+                "key": args.get("key").cloned().unwrap_or(Value::Null),
+                "mods": args.get("mods").cloned().unwrap_or(Value::Null),
+                "repeat": args.get("repeat").cloned().unwrap_or(Value::Null),
+                "focus_first": args.get("focus_first").cloned().unwrap_or(Value::Null),
+            }),
         )
         .await
     }

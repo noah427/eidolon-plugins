@@ -1,0 +1,65 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Gmail-like composer fixture</title>
+<style>
+  body { font: 16px sans-serif; margin: 2rem; }
+  [contenteditable] { border: 1px solid #888; min-height: 2.2em; padding: .3em; white-space: pre-wrap; }
+  label { display: block; margin-top: .7em; }
+  input { width: 22em; }
+</style>
+<!--
+  A fixture shaped like a mail composer: a draft-name field, addressing and
+  subject inputs, a rich body, a rich signature, a rich draft preview with no
+  accessible name, and a ghost-text hint. The body and signature are sibling
+  contenteditables, so an edit that "finds an editor" instead of using the named
+  target shows up as a changed neighbor.
+-->
+<label for="filename">Draft name</label>
+<input id="filename" aria-label="Draft name" value="Q3 update">
+<label for="to">To</label>
+<input id="to" aria-label="To" value="ada@example.com">
+<label for="subject">Subject</label>
+<input id="subject" aria-label="Subject" value="Q3 numbers">
+
+<label>Message Body</label>
+<div id="body" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Message Body"></div>
+
+<label>Signature</label>
+<div id="signature" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Signature">Noah</div>
+
+<label>Draft preview</label>
+<div id="draft" contenteditable="true" role="textbox" aria-multiline="true">confidential draft body</div>
+
+<div id="ghost" aria-hidden="true">Smart Compose ghost text</div>
+<button aria-label="Send">Send</button>
+
+<script>
+  window.__events = [];
+  window.__bodyEditing = false;
+  window.__smartComposeAccepted = false;
+
+  var body = document.getElementById("body");
+  body.addEventListener("input", function () {
+    window.__bodyEditing = true;
+  });
+  body.addEventListener("keydown", function (e) {
+    window.__events.push({
+      where: "body", key: e.key, code: e.code, keyCode: e.keyCode,
+      ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey,
+      trusted: e.isTrusted,
+    });
+    if (e.key === "Tab") {
+      // What Smart Compose does with Tab: it accepts the suggestion and cancels
+      // the browser's focus move. The assertion is that a synthetic key reaches
+      // this listener and that the listener cancels it; it is not that Google's
+      // own editor would accept an untrusted event.
+      e.preventDefault();
+      window.__smartComposeAccepted = true;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      this.blur();
+      window.__bodyEditing = false;
+    }
+  });
+</script>

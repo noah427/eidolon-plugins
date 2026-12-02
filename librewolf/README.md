@@ -2,7 +2,7 @@
 
 Work with the tabs a person **enables** in their **own** LibreWolf session, by
 clicking a toolbar button on each one: an inventory of every tab, and on an
-enabled one read, outline, click, type, scroll, navigate and go back. No browser
+enabled one read, outline, click, type, send a key or chord, scroll, navigate and go back. No browser
 of our own, no JS injection, and no browsing on the assistant's behalf.
 
 | tool | does |
@@ -13,7 +13,8 @@ of our own, no JS injection, and no browsing on the assistant's behalf.
 | `librewolf_structure` | a DOM-derived outline of one enabled tab: refs, roles, state, destinations, rects and occlusion |
 | `librewolf_prepare_pointer` | a ref's fresh, hit-tested point for a real desktop pointer — read-only, activates nothing |
 | `librewolf_click` | click one element of an enabled tab, by ref, and report what changed across the dispatch |
-| `librewolf_type` | set the text of one input or textarea of an enabled tab, by ref |
+| `librewolf_type` | set the text of one input, textarea or rich editor of an enabled tab, by ref |
+| `librewolf_key` | send one synthetic key or chord to a focused target, by ref or the page's focus |
 | `librewolf_field_value` | the value of one form control — the only verb that returns a value |
 | `librewolf_select` | choose the option(s) of one `<select>`, by ref |
 | `librewolf_set_checked` | put one checkbox or radio into the state you want |
@@ -96,7 +97,7 @@ wider than the boundary the bridge enforces: the bridge's origin is scheme, host
 
 *(This repository is a fork of `dxcently/eidolon-plugins`; the install line above names the fork, because the fork is where this plugin ships from.)*
    eidolon plugins trust librewolf
-   for v in status tabs read structure prepare_pointer field_value click type \
+   for v in status tabs read structure prepare_pointer field_value click type key \
             select set_checked submit screenshot download events watch scroll navigate \
             back detach; do
      eidolon plugins grant librewolf_$v file:~/.config/eidolon/librewolf.token
@@ -139,8 +140,77 @@ whose reply loses its document race may leave one bounded orphan until replaceme
 or revocation. `requires_subscription` is declaration metadata; watch-id validation
 at the source is what enforces installation, not that flag itself.
 
-`delta:true` returns only bounded event metadata, never page text. Typing in
-contenteditable editors remains unsupported pending real-editor verification.
+`delta:true` returns only bounded event metadata, never page text. Rich editors are
+edited by `librewolf_type` and keys are sent by `librewolf_key`; both are described
+below, including what they cannot honestly claim.
+
+### Rich editors and keys
+
+`librewolf_type` edits an `<input>`, a `<textarea>` or a contenteditable rich editor:
+
+```json
+{"tab_id": 7, "ref": "e12-ab12cd34", "text": "Hi Ada,\n\nHere are the numbers.\nNoah"}
+```
+
+- A `ref` may name the editing host itself or a wrapper whose subtree holds
+  **exactly one** contenteditable. A wrapper with two is refused as ambiguous: an
+  edit that "found an editor" by guessing could change the wrong cell.
+- Multiline text is preserved. For a rich editor the command is the browser's own
+  `insertText` on a selection confined to that host, so Gmail-style composers and
+  notebook cells receive trusted `input` events and keep their undo stack. The
+  answer's `method` says what ran — `value`, `execCommand:insertText`, or
+  `dom-range` when the command was unavailable — and `events` reports up to four
+  of the page's own input events with `input_type` and `trusted`. This is not a
+  person's typing; an editor that requires a trusted **key** event will ignore it.
+- `text_equal` compares the editor's line text (CRLF folded, one trailing newline
+  tolerated), never returns the text, and is the state immediately after the
+  command — not proof of a later render or save. Read the value with
+  `librewolf_field_value`.
+
+`librewolf_key` sends one key or chord:
+
+```json
+{"tab_id": 7, "ref": "e12-ab12cd34", "key": "Escape"}
+{"tab_id": 7, "ref": "e12-ab12cd34", "key": "Enter", "mods": ["ctrl"], "focus_first": true}
+{"tab_id": 7, "key": "Tab"}
+```
+
+- Key names are a single character (`a`, `7`, `?`), a punctuation name (`period`,
+  `comma`, `slash`, `bracketleft`, `minus`, `equal`), or a named key (`Return`,
+  `Escape`, `Tab`, `Backspace`, `Delete`, arrows, `Home`, `End`, `PageUp`,
+  `PageDown`, `Space`, `F1`–`F12`). `mods` are `ctrl`, `shift`, `alt`, `meta`
+  (also `cmd`/`super`/`win`/`logo`) and `altgr`; an unknown name is refused rather
+  than dropped. `repeat` is 1–20.
+- With a `ref` the target must already hold the focus unless `focus_first` is
+  true; without one the page's own focused element is the target, and a page with
+  nothing focused refuses. The document body does not count as a target. A key
+  aimed at an unfocused cell is refused rather than sent to whichever element has
+  the focus.
+- **Every event is synthetic.** The answer always says `synthetic: true` and
+  `event_trusted: false`; there is no way for a WebExtension to deliver a trusted
+  keystroke. No separate modifier `keydown`/`keyup` is dispatched. A page that
+  requires trusted input will ignore the key. `default_prevented: true` means a
+  listener canceled the event, not that an editor acted on it. `text_changed` is
+  the target's own text before/after, absent when it has no text to read, and is
+  correlation, not proof that the key caused a change. `effect` is
+  `"not_observed"` unless that text changed. Use `librewolf_field_value` to read
+  the value and selection afterwards.
+
+For a named control, `librewolf_field_value` also returns `selection` when one
+exists: `start`, `end`, `collapsed`, `direction`, `within`, `focused`, and a
+`basis`. The basis is `value` for an input/textarea (offsets into its value) and
+`text-content` for a contenteditable (offsets count characters in its text nodes;
+a rendered line break from a `<br>` or a block edge is not a character and is not
+counted). The offsets are therefore not promised to index the same string as
+`value` (the editor's `innerText`). A selection outside the named control is
+reported as `within: false` and carries no offsets.
+
+Limits worth saying plainly: these fixtures are Gmail-shaped and
+CodeMirror-shaped, not Gmail and Colab themselves; a rich editor with its own
+model may re-render or reject either path; ghost text or a suggestion overlay may
+or may not be part of `innerText`; and an `insertText` can normalize whitespace.
+The harness records the page's own `input` events, but the only browser here is
+the disposable headless one the test starts.
 
 ### The `downloads` permission, and the one thing an assistant cannot do
 
@@ -322,6 +392,28 @@ snapshot (refused, nothing runs). The wider fake-browser and disposable-headless
 harnesses that this README describes below are not part of this checkout; the
 focused harness is what this branch ships and runs.
 
+The editing path has its own harness: the shipped `background.js` is loaded in a
+Node VM so its own `structureCode`/`typeCode`/`fieldValueCode`/`keyCode` generate
+the payloads, and those payloads run in a **disposable headless LibreWolf** with
+its own temporary profile and temp HOME. Two fixtures stand in for the jobs people
+actually attempted — a mail composer and a notebook with two cell editors:
+
+```bash
+bash tests/librewolf/rich-editor/run.sh
+```
+
+It checks that a multiline edit lands in the named editor and reads back; that the
+filename/subject/signature/neighbor cell and the outputs did not change; that a
+plain field's and a rich editor's selection readback names its basis; that a key
+or chord reaches the focused target and is reported as synthetic and untrusted;
+that Escape leaves edit mode; that a wrapper with one editor can be used and a
+wrapper with two is refused as ambiguous. It does **not** cover the extension's
+native port, the host's document binding, the toolbar click or the `activeTab`
+grant — those need the extension loaded, and the click needs a person and a
+visible browser. It also cannot make a page accept an untrusted key: its notebook
+fixture has a keydown handler that accepts one, precisely so the dispatch path can
+be observed.
+
 The checks that need no browser but do need the real binary — the native framing,
 the token file's rules, the launch arguments, and the generation/document binding
 including a same-URL reload and a revocation that races a read — are a fake
@@ -330,28 +422,6 @@ extension on the other end of a pipe:
 ```bash
 cargo test -p eidolon-librewolf
 ```
-
-Two harnesses, and what each one is evidence of:
-
-```bash
-# no browser: every verb's answer when the bridge is not running
-t=$(mktemp -d); HOME=$t XDG_CONFIG_HOME=$t/cfg XDG_STATE_HOME=$t/state XDG_DATA_HOME=$t/data \
-  bash tests/librewolf/run.sh
-
-# a disposable headless LibreWolf, its own profile and temp HOME, local pages
-t=$(mktemp -d); HOME=$t XDG_CONFIG_HOME=$t/cfg XDG_STATE_HOME=$t/state XDG_DATA_HOME=$t/data \
-  bash tests/librewolf/throwaway.sh
-```
-
-The second one drives a real browser end to end: the browser spawns this host,
-the extension connects, a page's text and outline come back, a new document ends
-the attachment, a second attach works, `detach` ends it, and stopping the browser
-takes the host with it. **It does not cover the toolbar click.** A headless
-browser has no toolbar, so that harness *substitutes* the click with a test-only
-trigger and a host permission for the local test origin, in a copy of the
-extension. **The real click and the `activeTab` grant it creates are not covered
-by any automated check here**; they need a person and a visible browser, and that
-acceptance step is separate on purpose.
 
 ## The trust boundary, said exactly
 
@@ -363,7 +433,7 @@ another. Say which is which:
   After that, a read runs with no person in the loop — which is the intended
   shape, because the person in the loop is the click, not a prompt. `tabs`,
   `status`, `read`, `structure` and `prepare_pointer` are declared `read_only`
-  because they change nothing in the browser; `click`, `type`, `scroll`, `navigate`, `back` and
+  because they change nothing in the browser; `click`, `type`, `key`, `scroll`, `navigate`, `back` and
   `detach` are `mutating` because they change the page's state or the bridge's.
   A tool that is *sensitive* is not the same as a tool that *mutates*, and
   labelling a read `mutating` would only buy a prompt, not a check. If an operator

@@ -40,7 +40,7 @@
 
 const HOST_NAME = "eidolon_librewolf";
 const ADDON_ID = "librewolf-bridge@eidolon.local";
-const EXT_VERSION = "0.3.0";
+const EXT_VERSION = "0.4.0";
 
 // The wire between this half and the host. The two ship together, and the host
 // refuses a hello that does not name this version rather than guessing at a
@@ -633,6 +633,7 @@ async function onCommand(msg) {
     if (op === "field_value") return runFieldValue(id, entry, msg.args || {});
     if (op === "click") return runClick(id, entry, msg.args || {});
     if (op === "type") return runType(id, entry, msg.args || {});
+    if (op === "key") return runKey(id, entry, msg.args || {});
     if (op === "select") return runSelect(id, entry, msg.args || {});
     if (op === "set_checked") return runSetChecked(id, entry, msg.args || {});
     if (op === "submit") return runSubmit(id, entry, msg.args || {});
@@ -775,6 +776,19 @@ async function runFieldValue(id, entry, args) {
             "the page yielded no value for this control; nothing is returned rather than an empty field",
         );
     }
+    if (got.page.selection && typeof got.page.selection === "object") {
+        // A bounded, named shape: offsets and flags only, never page text.
+        const raw = got.page.selection;
+        const clean = {};
+        if (Number.isFinite(raw.start)) clean.start = raw.start;
+        if (Number.isFinite(raw.end)) clean.end = raw.end;
+        if (typeof raw.collapsed === "boolean") clean.collapsed = raw.collapsed;
+        if (typeof raw.within === "boolean") clean.within = raw.within;
+        if (typeof raw.direction === "string") clean.direction = raw.direction.slice(0, 16);
+        if (typeof raw.basis === "string") clean.basis = raw.basis.slice(0, 32);
+        out.selection = clean;
+    }
+    if (typeof got.page.focused === "boolean") out.focused = got.page.focused;
     reply(id, entry, true, out);
 }
 
@@ -861,21 +875,133 @@ async function runType(id, entry, args) {
     if (typeof args.text !== "string") {
         return reply(id, entry, false, null, "type needs text to type");
     }
+    if (args.text.length > TYPE_MAX_CHARS) {
+        return reply(
+            id,
+            entry,
+            false,
+            null,
+            "type was given " + args.text.length + " characters; this bridge sends at most " + TYPE_MAX_CHARS + " in one call",
+        );
+    }
     const got = await inject(entry, typeCode(entry, ref, args.text), "type", true);
     if (!got.ok) return reply(id, entry, false, null, got.error);
     if (got.page.error) return reply(id, entry, false, null, String(got.page.error));
     noteLiveUrl(entry, got.page.href);
+    // The events are the page's own report of what fired during the command, bounded
+    // to four and reduced to type/inputType/isTrusted. They are evidence about the
+    // dispatch, not a claim that the page kept the text.
+    const events = Array.isArray(got.page.events)
+        ? got.page.events.slice(0, 4).map((e) => ({
+            type: String((e && e.type) || ""),
+            input_type: String((e && e.inputType) || ""),
+            trusted: !!(e && e.trusted),
+        }))
+        : [];
     reply(id, entry, true, {
         tab_id: entry.tab_id,
         ref: String(args.ref),
         typed: args.text.length,
+        lines: Number.isFinite(got.page.lines) ? got.page.lines : args.text.split(/\r\n?|\n/).length,
+        // Which path actually ran: a plain value set, the browser's editing command,
+        // or a DOM insertion confined to the same host. They are not interchangeable.
+        method: String(got.page.method || ""),
         // The immediate read-back, computed in the page and reduced to booleans: the
-        // value never leaves it. `text_equal` is the state right after the events
-        // were dispatched, not a promise about a later re-render, normalisation or
-        // save; `connected` says whether the element is still in the document.
+        // value never leaves it. For a rich editor `text_equal` compares line text
+        // (CRLF folded, one trailing newline tolerated); for a field it is exact.
+        comparison: String(got.page.comparison || ""),
         text_equal: got.page.text_equal === true,
         connected: got.page.connected === true,
+        focused: got.page.focused === true,
+        events: events,
         url: got.page.href,
+        untrusted: true,
+    });
+}
+
+/// A key or chord sent to a focused target. The ref is optional: without one the page's
+/// own focused element is the target. With one, the element must already be focused
+/// unless `focus_first` says to focus it here. Every event is synthetic, and the answer
+/// never pretends otherwise; `text_changed` is the target's own text before/after the
+/// dispatch, absent when the target exposes no text.
+async function runKey(id, entry, args) {
+    if (typeof args.key !== "string" || args.key.length === 0) {
+        return reply(id, entry, false, null, "key needs a key name, such as Return, Escape, Tab, a, or period");
+    }
+    const mods = normalizeMods(args.mods);
+    if (mods === null) {
+        return reply(
+            id,
+            entry,
+            false,
+            null,
+            "key mods must be an array of ctrl, shift, alt, meta (or cmd/super) and altgr; got " + JSON.stringify(args.mods),
+        );
+    }
+    // An uppercase single letter means Shift+that letter, as it does in a key name.
+    if (args.key.length === 1 && /[A-Z]/.test(args.key) && !mods.includes("shift")) {
+        mods.push("shift");
+    }
+    const spec = keySpec(args.key, mods);
+    if (spec === null) {
+        return reply(
+            id,
+            entry,
+            false,
+            null,
+            "key does not understand " + JSON.stringify(args.key) + "; use a single character, a punctuation name (period, comma, slash), or a named key (Return, Escape, Tab, Backspace, Delete, ArrowLeft, Home, End, PageUp, PageDown, Space, F1-F12)",
+        );
+    }
+    let ref = null;
+    if (args.ref !== undefined && args.ref !== null && args.ref !== "") {
+        ref = refOf(args.ref);
+        if (ref === null) {
+            return reply(id, entry, false, null, "key's ref is not " + REF_HINT + "; " + JSON.stringify(String(args.ref)) + " is not one");
+        }
+    }
+    const repeat = clampInt(args.repeat, 1, 20);
+    replyWithKey(await inject(entry, keyCode(entry, ref, {
+        key: spec.key,
+        code: spec.code,
+        keyCode: spec.keyCode,
+        charCode: spec.charCode,
+        keypress: spec.keypress,
+        mods: mods,
+        repeat: repeat,
+        focus_first: args.focus_first === true,
+    }), "key", true), id, entry, args, spec, mods, repeat);
+}
+
+function replyWithKey(got, id, entry, args, spec, mods, repeat) {
+    if (!got.ok) return reply(id, entry, false, null, got.error);
+    if (got.page.error) return reply(id, entry, false, null, String(got.page.error));
+    noteLiveUrl(entry, got.page.href);
+    const page = got.page;
+    reply(id, entry, true, {
+        tab_id: entry.tab_id,
+        ref: args.ref === undefined || args.ref === null || args.ref === "" ? null : String(args.ref),
+        key: spec.key,
+        code: spec.code,
+        mods: mods,
+        repeat: repeat,
+        dispatched: page.dispatched === true,
+        // Said in every answer, not only in the documentation: these are constructed
+        // KeyboardEvents. No trusted key event is delivered, and no separate modifier
+        // keydown/keyup is sent.
+        synthetic: true,
+        event_trusted: false,
+        keydown: page.keydown || 0,
+        keypress: page.keypress || 0,
+        keyup: page.keyup || 0,
+        // A listener canceled the event. That is not the same as an editor acting on it.
+        default_prevented: page.default_prevented === true,
+        // The target's own text before/after the dispatch, when it has text to read.
+        // null means there was nothing to compare, not that nothing changed.
+        text_changed: typeof page.text_changed === "boolean" ? page.text_changed : null,
+        effect: page.effect === "text_changed" ? "text_changed" : "not_observed",
+        target: page.target || null,
+        connected: page.connected === true,
+        url: page.href,
         untrusted: true,
     });
 }
@@ -2219,13 +2345,109 @@ function fieldValueCode(entry, ref) {
             }
             return Object.assign({}, identity, { values: values, multiple: true, truncated: cut });
         }
+        // Where the caret or selection sits, in the same units as the value this call
+        // returns: value offsets for an input/textarea, and text-content offsets for a
+        // contenteditable. A rich editor's innerText inserts a line break at block
+        // boundaries that are not characters in the DOM, so its selection offsets are on
+        // the text-content basis and can be smaller than the same caret's index in
+        // value; the basis is named in the answer rather than left to be guessed.
+        const selectionOf = () => {
+            const focused = document.activeElement === el || (document.activeElement && el.contains(document.activeElement));
+            if (tag === "input" || tag === "textarea") {
+                try {
+                    const start = el.selectionStart;
+                    const end = el.selectionEnd;
+                    if (typeof start !== "number" || typeof end !== "number") return null;
+                    return {
+                        start: start,
+                        end: end,
+                        collapsed: start === end,
+                        direction: String(el.selectionDirection || "none"),
+                        basis: "value",
+                        within: focused,
+                    };
+                } catch (e) {
+                    return null;
+                }
+            }
+            if (el.isContentEditable === true && typeof window.getSelection === "function") {
+                const selection = window.getSelection();
+                if (!selection || selection.rangeCount === 0) return null;
+                const range = selection.getRangeAt(0);
+                const inside = el.contains(range.startContainer) && el.contains(range.endContainer);
+                if (!inside) {
+                    return {
+                        collapsed: range.collapsed === true,
+                        direction: String(selection.direction || "none"),
+                        basis: "text-content",
+                        within: false,
+                    };
+                }
+                // Count characters in the editor's TEXT NODES before the boundary. A
+                // rendered break (a <br> or a block edge) is not a character in that
+                // basis, which is why the answer names the basis instead of promising
+                // that an offset indexes the same string as value (innerText).
+                const offsetOf = (node, offset) => {
+                    if (node === el) {
+                        let total = 0;
+                        for (let i = 0; i < offset && i < el.childNodes.length; i++) {
+                            const piece = document.createRange();
+                            piece.selectNodeContents(el.childNodes[i]);
+                            total += piece.toString().replace(/\\r\\n?|\\n/g, "").length;
+                        }
+                        return total;
+                    }
+                    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
+                    let total = 0;
+                    while (walker.nextNode()) {
+                        const text = walker.currentNode;
+                        if (text === node) return total + offset;
+                        if (node.nodeType === 1 && node.contains(text)) {
+                            // An element boundary: text inside it is before only for the
+                            // children the boundary precedes.
+                            const before = document.createRange();
+                            before.selectNodeContents(el);
+                            try {
+                                before.setEnd(node, offset);
+                            } catch (e) {
+                                return total;
+                            }
+                            if (before.comparePoint(text, 0) <= 0) total += text.data.length;
+                            continue;
+                        }
+                        total += text.data.length;
+                    }
+                    return total;
+                };
+                return {
+                    start: offsetOf(range.startContainer, range.startOffset),
+                    end: offsetOf(range.endContainer, range.endOffset),
+                    collapsed: range.collapsed === true,
+                    direction: String(selection.direction || "none"),
+                    basis: "text-content",
+                    within: focused,
+                };
+            }
+            return null;
+        };
+        const focusedNow = document.activeElement === el || (document.activeElement && el.contains(document.activeElement));
         if (tag === "input" || tag === "textarea" || tag === "select") {
             const c = capped(el.value);
-            return Object.assign({}, identity, { value: c.text, truncated: c.truncated });
+            return Object.assign({}, identity, {
+                value: c.text,
+                truncated: c.truncated,
+                selection: selectionOf(),
+                focused: focusedNow,
+            });
         }
         if (el.isContentEditable === true) {
             const c = capped(el.innerText);
-            return Object.assign({}, identity, { value: c.text, truncated: c.truncated });
+            return Object.assign({}, identity, {
+                value: c.text,
+                truncated: c.truncated,
+                selection: selectionOf(),
+                focused: focusedNow,
+            });
         }
         return Object.assign({}, identity, { redacted: "not-a-value-control" });
 `,
@@ -2495,25 +2717,57 @@ function clickCode(entry, ref) {
     );
 }
 
-// Typing is a value set and the events a page listens for, not a person's
-// keystrokes: `el.value = text` plus `input` and `change`. Nothing here can deliver
-// a trusted key event, so a page that requires one (some editors) will not take this.
-// A read-only field is refused rather than silently left alone.
+// Typing into a plain field is a value set and the events a page listens for. Typing
+// into a rich editor is the browser's own editing command on the editor's selection:
+// `insertText` delivers trusted `input` events, keeps the browser's undo stack and
+// lets an editor such as Gmail's composer or a notebook cell see a change it knows
+// how to adopt. The command is script-initiated but the events it fires are the
+// browser's, and the answer reports which path ran rather than calling both "typing".
+// Nothing here delivers a person's keystroke: a page that requires a trusted key
+// event will not take this, and the answer says `method` and `event_trusted` instead
+// of pretending otherwise.
 //
-// The answer reports `text_equal`: whether the field holds the text just set, read
-// immediately after the events were dispatched, and `connected`, whether the element
-// is still in the document. That is the *immediate* state and nothing more — it does
-// not establish that the text survives a later re-render, a page's own normalising of
-// its state, or a save. The value itself never comes back; only equality against the
-// text this call supplied.
+// A ref may name the editing host itself or a wrapper whose subtree holds exactly one
+// contenteditable: exactly one, because "first editor inside this box" is a guess that
+// can edit a different cell than the caller meant. Selection is confined to that host,
+// so the operation cannot rewrite a sibling editor.
+//
+// The answer reports `text_equal` against the *line text* (CRLF folded to LF, one
+// trailing newline tolerated, because browsers represent a final break differently)
+// read immediately after the command, and `connected`, whether the host is still in
+// the document. That is the immediate state, not a promise about a later re-render,
+// normalisation or save, and the value itself never comes back.
+const TYPE_MAX_CHARS = 200000;
+
 function typeCode(entry, ref, text) {
     const label = "e" + (ref.index + 1) + "-" + ref.snapshot;
     const literal = JSON.stringify(text);
     return actionCode(
         entry,
-        `${refLookup(ref.index, label, ref.snapshot)}        const tag = (el.localName || "").toLowerCase();
-        if (tag !== "input" && tag !== "textarea") {
-            return Object.assign({}, identity, { error: "element ${label} is a " + tag + ", and type only sets the value of an input or a textarea; typing into a contenteditable is not supported yet" });
+        `${refLookup(ref.index, label, ref.snapshot)}        const text = ${literal};
+        const tag = (el.localName || "").toLowerCase();
+        const formField = tag === "input" || tag === "textarea";
+        // The editing host: the named element itself, or the single contenteditable in
+        // its subtree. Two editors in a wrapper is an ambiguous target, not a reason to
+        // edit the first one.
+        let host = el;
+        let rich = el.isContentEditable === true;
+        if (!formField && !rich) {
+            let editors = [];
+            try {
+                editors = el.querySelectorAll ? Array.from(el.querySelectorAll('[contenteditable="true"]')) : [];
+            } catch (e) {
+                editors = [];
+            }
+            if (editors.length === 1) {
+                host = editors[0];
+                rich = true;
+            } else if (editors.length > 1) {
+                return Object.assign({}, identity, { error: "element ${label} holds " + editors.length + " contenteditable editors, so which one to edit is ambiguous; name one of them with its own ref from librewolf_structure" });
+            }
+        }
+        if (!formField && !rich) {
+            return Object.assign({}, identity, { error: "element ${label} is a " + tag + ", and type sets an input, a textarea or a contenteditable; this is none of them" });
         }
         const off = (node) => {
             if (node && typeof node.matches === "function") {
@@ -2525,23 +2779,412 @@ function typeCode(entry, ref, text) {
             }
             return !!node && node.disabled === true;
         };
-        if (off(el)) {
+        if (off(host) || (host.getAttribute && host.getAttribute("aria-disabled") === "true")) {
             return Object.assign({}, identity, { error: "element ${label} is disabled" });
         }
-        if (el.readOnly === true) {
+        if (host.readOnly === true || (host.getAttribute && host.getAttribute("aria-readonly") === "true")) {
             return Object.assign({}, identity, { error: "element ${label} is read-only, so nothing was set" });
         }
-        if (typeof el.focus === "function") el.focus();
-        el.value = ${literal};
+        if (typeof host.focus === "function") host.focus();
 
-        if (typeof el.dispatchEvent === "function") {
-            el.dispatchEvent(new Event("input", { bubbles: true }));
-            el.dispatchEvent(new Event("change", { bubbles: true }));
+        if (formField) {
+            host.value = text;
+            if (typeof host.dispatchEvent === "function") {
+                host.dispatchEvent(new Event("input", { bubbles: true }));
+                host.dispatchEvent(new Event("change", { bubbles: true }));
+            }
+            return Object.assign({}, identity, {
+                typed: text.length,
+                lines: text.split(/\\r\\n?|\\n/).length,
+                method: "value",
+                comparison: "exact",
+                text_equal: host.value === text,
+                connected: host.isConnected !== false,
+                focused: document.activeElement === host,
+            });
+        }
+
+        const active = document.activeElement;
+        const focused = active === host || host.contains(active) || (active && active.contains(host));
+        if (!focused) {
+            return Object.assign({}, identity, { error: "element ${label} could not take focus, so an editing command would go nowhere; it may be a wrapper or not focusable" });
+        }
+
+        const fold = (s) => String(s === undefined || s === null ? "" : s).replace(/\\r\\n?/g, "\\n").replace(/\\n$/, "");
+        const readText = () => fold(host.innerText);
+        const events = [];
+        const onInput = (e) => {
+            if (events.length < 4) {
+                events.push({
+                    type: String(e.type || ""),
+                    inputType: String(e.inputType || ""),
+                    trusted: e.isTrusted === true,
+                });
+            }
+        };
+        if (typeof host.addEventListener === "function") host.addEventListener("input", onInput, true);
+
+        let method = "";
+        let refused = null;
+        try {
+            const range = document.createRange();
+            range.selectNodeContents(host);
+            const selection = window.getSelection ? window.getSelection() : null;
+            if (selection) {
+                selection.removeAllRanges();
+                selection.addRange(range);
+            }
+            let done = false;
+            try {
+                done = typeof document.execCommand === "function" && document.execCommand("insertText", false, text) === true;
+            } catch (e) {
+                done = false;
+            }
+            if (done) {
+                method = "execCommand:insertText";
+            } else {
+                // The editing command was unavailable or declined. Fall back to a DOM
+                // insertion confined to the same host. Ask the page first with a
+                // cancelable beforeinput: an editor that handles the mutation itself
+                // cancels it, and then this stops rather than writing over that editor.
+                let allowed = true;
+                if (typeof host.dispatchEvent === "function" && typeof InputEvent === "function") {
+                    allowed = host.dispatchEvent(new InputEvent("beforeinput", {
+                        inputType: "insertText",
+                        data: text,
+                        bubbles: true,
+                        cancelable: true,
+                        composed: true,
+                    }));
+                }
+                if (!allowed) {
+                    refused = "the editor canceled beforeinput, so nothing was inserted";
+                } else {
+                    let target = null;
+                    try {
+                        const selection = window.getSelection ? window.getSelection() : null;
+                        const selected = selection && selection.rangeCount ? selection.getRangeAt(0) : null;
+                        if (selected && host.contains(selected.startContainer) && host.contains(selected.endContainer)) {
+                            target = selected;
+                        } else {
+                            target = document.createRange();
+                            target.selectNodeContents(host);
+                        }
+                        target.deleteContents();
+                        const fragment = document.createDocumentFragment();
+                        const lines = text.split(/\\r\\n?|\\n/);
+                        for (let i = 0; i < lines.length; i++) {
+                            if (i > 0) fragment.appendChild(document.createElement("br"));
+                            fragment.appendChild(document.createTextNode(lines[i]));
+                        }
+                        const last = fragment.lastChild;
+                        target.insertNode(fragment);
+                        if (last) {
+                            const after = document.createRange();
+                            after.setStartAfter(last);
+                            after.collapse(true);
+                            if (selection) {
+                                selection.removeAllRanges();
+                                selection.addRange(after);
+                            }
+                        }
+                        method = "dom-range";
+                        if (typeof host.dispatchEvent === "function" && typeof InputEvent === "function") {
+                            host.dispatchEvent(new InputEvent("input", {
+                                inputType: "insertText",
+                                data: text,
+                                bubbles: true,
+                                composed: true,
+                            }));
+                        } else if (typeof host.dispatchEvent === "function") {
+                            host.dispatchEvent(new Event("input", { bubbles: true }));
+                        }
+                    } catch (e) {
+                        refused = "the DOM insertion failed: " + String(e);
+                    }
+                }
+            }
+        } finally {
+            if (typeof host.removeEventListener === "function") host.removeEventListener("input", onInput, true);
+        }
+        if (refused) {
+            return Object.assign({}, identity, { error: refused });
         }
         return Object.assign({}, identity, {
-            typed: ${literal}.length,
-            text_equal: el.value === ${literal},
-            connected: el.isConnected !== false,
+            typed: text.length,
+            lines: text.split(/\\r\\n?|\\n/).length,
+            method: method,
+            comparison: "line-text",
+            text_equal: readText() === fold(text),
+            connected: host.isConnected !== false,
+            focused: document.activeElement === host || host.contains(document.activeElement),
+            events: events,
+        });`,
+    );
+}
+
+// ---- keys, and what a synthetic key can honestly be --------------------------
+//
+// `librewolf_key` dispatches KeyboardEvents and nothing more. In a WebExtension
+// there is no way to make the browser treat them as a person's input: every one is
+// `isTrusted === false`, so an editor that insists on trusted input will ignore it.
+// The answer says `synthetic: true` and `event_trusted: false` every time, and
+// `effect: "not_observed"` unless the target's own text actually moved — a
+// `default_prevented` event proves a listener ran, not that an editor accepted the
+// key. A caller who needs a real keystroke needs the desktop, not this verb.
+//
+// A chord is one keydown/keypress/keyup pair with the modifier flags set. No separate
+// modifier keydown/keyup is dispatched, so a page that tracks a modifier key as a
+// keydown of its own will not see one. That limitation is in the answer's note too.
+
+const NAMED_KEYS = {
+    return: ["Enter", "Enter", 13],
+    enter: ["Enter", "Enter", 13],
+    escape: ["Escape", "Escape", 27],
+    esc: ["Escape", "Escape", 27],
+    tab: ["Tab", "Tab", 9],
+    backspace: ["Backspace", "Backspace", 8],
+    delete: ["Delete", "Delete", 46],
+    del: ["Delete", "Delete", 46],
+    insert: ["Insert", "Insert", 45],
+    space: [" ", "Space", 32],
+    arrowleft: ["ArrowLeft", "ArrowLeft", 37],
+    left: ["ArrowLeft", "ArrowLeft", 37],
+    arrowup: ["ArrowUp", "ArrowUp", 38],
+    up: ["ArrowUp", "ArrowUp", 38],
+    arrowright: ["ArrowRight", "ArrowRight", 39],
+    right: ["ArrowRight", "ArrowRight", 39],
+    arrowdown: ["ArrowDown", "ArrowDown", 40],
+    down: ["ArrowDown", "ArrowDown", 40],
+    home: ["Home", "Home", 36],
+    end: ["End", "End", 35],
+    pageup: ["PageUp", "PageUp", 33],
+    pgup: ["PageUp", "PageUp", 33],
+    pagedown: ["PageDown", "PageDown", 34],
+    pgdn: ["PageDown", "PageDown", 34],
+    contextmenu: ["ContextMenu", "ContextMenu", 93],
+};
+for (let i = 1; i <= 12; i++) NAMED_KEYS["f" + i] = ["F" + i, "F" + i, 111 + i];
+
+// name: [code, keyCode, unshifted, shifted]
+const PUNCTUATION = {
+    period: ["Period", 190, ".", ">"],
+    comma: ["Comma", 188, ",", "<"],
+    slash: ["Slash", 191, "/", "?"],
+    backslash: ["Backslash", 220, "\\", "|"],
+    semicolon: ["Semicolon", 186, ";", ":"],
+    quote: ["Quote", 222, "'", "\""],
+    bracketleft: ["BracketLeft", 219, "[", "{"],
+    bracketright: ["BracketRight", 221, "]", "}"],
+    minus: ["Minus", 189, "-", "_"],
+    equal: ["Equal", 187, "=", "+"],
+    backquote: ["Backquote", 192, "`", "~"],
+};
+
+const MOD_ALIASES = {
+    ctrl: "ctrl", control: "ctrl", shift: "shift", alt: "alt",
+    meta: "meta", cmd: "meta", command: "meta", super: "meta", win: "meta", logo: "meta",
+    altgr: "altgr",
+};
+
+/// The modifiers as keyboard flags. Unknown names are refused rather than dropped:
+/// a silently ignored `controll` would send a plain key where a chord was meant.
+function normalizeMods(mods) {
+    if (mods === undefined || mods === null) return [];
+    if (!Array.isArray(mods)) return null;
+    const out = [];
+    for (const raw of mods) {
+        if (typeof raw !== "string") return null;
+        const word = MOD_ALIASES[raw.toLowerCase()];
+        if (!word) return null;
+        if (word === "altgr") {
+            if (!out.includes("ctrl")) out.push("ctrl");
+            if (!out.includes("alt")) out.push("alt");
+        } else if (!out.includes(word)) {
+            out.push(word);
+        }
+    }
+    return out;
+}
+
+/// Resolve one key name to the fields a KeyboardEvent carries. A name is a single
+/// character (`a`, `7`, `?`), a punctuation word (`period`), or a named key
+/// (`Return`, `Escape`, `ArrowLeft`, `F1`). Anything else is refused: guessing would
+/// dispatch a key the caller did not ask for.
+function keySpec(name, mods) {
+    const lower = String(name).toLowerCase();
+    const shift = mods.includes("shift");
+    if (Object.prototype.hasOwnProperty.call(NAMED_KEYS, lower)) {
+        const [key, code, keyCode] = NAMED_KEYS[lower];
+        return { key: key, code: code, keyCode: keyCode, charCode: key === "Enter" ? 13 : (key === " " ? 32 : 0), keypress: key === "Enter" || key === " " };
+    }
+    if (Object.prototype.hasOwnProperty.call(PUNCTUATION, lower)) {
+        const [code, keyCode, plain, shifted] = PUNCTUATION[lower];
+        const ch = shift ? shifted : plain;
+        return { key: ch, code: code, keyCode: keyCode, charCode: ch.charCodeAt(0), keypress: true };
+    }
+    if (String(name).length === 1) {
+        const ch = String(name);
+        if (/[a-zA-Z]/.test(ch)) {
+            const upper = ch.toUpperCase();
+            return {
+                key: shift ? upper : upper.toLowerCase(),
+                code: "Key" + upper,
+                keyCode: upper.charCodeAt(0),
+                charCode: (shift ? upper : upper.toLowerCase()).charCodeAt(0),
+                keypress: true,
+            };
+        }
+        if (/[0-9]/.test(ch)) {
+            const shifted = ")!@#$%^&*("[Number(ch)];
+            return {
+                key: shift ? shifted : ch,
+                code: "Digit" + ch,
+                keyCode: 48 + Number(ch),
+                charCode: (shift ? shifted : ch).charCodeAt(0),
+                keypress: true,
+            };
+        }
+        // A shifted digit is a character of its own ("!"), and a caller naming it
+        // should get the Shift flag a page would see with a person's key.
+        if (")!@#$%^&*(".includes(ch)) {
+            const digit = ")!@#$%^&*(".indexOf(ch);
+            if (!mods.includes("shift")) mods.push("shift");
+            return {
+                key: ch,
+                code: "Digit" + digit,
+                keyCode: 48 + digit,
+                charCode: ch.charCodeAt(0),
+                keypress: true,
+            };
+        }
+        for (const [word, [code, keyCode, plain, shifted]] of Object.entries(PUNCTUATION)) {
+            if (ch === plain || ch === shifted) {
+                const useShift = shift || ch === shifted;
+                if (useShift && !mods.includes("shift")) mods.push("shift");
+                return {
+                    key: useShift ? shifted : plain,
+                    code: code,
+                    keyCode: keyCode,
+                    charCode: (useShift ? shifted : plain).charCodeAt(0),
+                    keypress: true,
+                };
+            }
+        }
+    }
+    return null;
+}
+
+/// The page half. `spec` is already resolved; nothing here guesses a key name, and
+/// nothing here claims a trusted event. With a ref, the target must already hold the
+/// focus unless `focus_first` is set — sending a chord to an element the keyboard is
+/// not aimed at is the mistake this refusal exists to prevent. Without a ref the
+/// target is whatever the page has focused, and a page with nothing focused refuses.
+function keyCode(entry, ref, spec) {
+    const literal = JSON.stringify(spec);
+    const preamble = ref
+        ? `${refLookup(ref.index, "e" + (ref.index + 1) + "-" + ref.snapshot, ref.snapshot)}        let target = el;`
+        : `        let target = document.activeElement;
+        if (!target || target === document.body || target === document.documentElement) {
+            return Object.assign({}, identity, { error: "nothing is focused in the page, so there is no target for a key" });
+        }`;
+    return actionCode(
+        entry,
+        `${preamble}
+        const spec = ${literal};
+        const active = document.activeElement;
+        // Focus belongs to the target when it IS the target, when the target is a
+        // wrapper and focus is inside it, or when the focused element is the
+        // contenteditable editing host that contains the target. The document body
+        // contains everything; it is not a target and must not stand in for one.
+        const holds = (a, b) => !!a && !!b && (a === b || b.contains(a) || (a.contains(b) && a.isContentEditable === true));
+        if (!holds(active, target)) {
+            if (spec.focus_first !== true) {
+                return Object.assign({}, identity, { error: "the key target is not the focused element; click it first, or pass focus_first: true to focus it here" });
+            }
+            if (typeof target.focus === "function") target.focus();
+        }
+        const now = document.activeElement;
+        if (!holds(now, target)) {
+            return Object.assign({}, identity, { error: "the key target could not take focus; it may be a wrapper rather than the editable control, so the key would go elsewhere" });
+        }
+        // Dispatch to what the page actually focused when it is the target or its
+        // editing host: a wrapper's own key listeners still see the event as it bubbles.
+        const sink = now && now !== document.body && now !== document.documentElement && holds(now, target) ? now : target;
+        const readable = (node) => {
+            if (!node) return null;
+            const t = (node.localName || "").toLowerCase();
+            if (t === "input" || t === "textarea") return String(node.value === undefined || node.value === null ? "" : node.value);
+            if (node.isContentEditable === true) return String(node.innerText === undefined || node.innerText === null ? "" : node.innerText);
+            return null;
+        };
+        const before = readable(sink);
+        const make = (type) => {
+            const init = {
+                key: spec.key,
+                code: spec.code,
+                location: 0,
+                repeat: false,
+                bubbles: true,
+                cancelable: type !== "keyup",
+                composed: true,
+                ctrlKey: spec.mods.indexOf("ctrl") >= 0,
+                shiftKey: spec.mods.indexOf("shift") >= 0,
+                altKey: spec.mods.indexOf("alt") >= 0,
+                metaKey: spec.mods.indexOf("meta") >= 0,
+            };
+            const event = new KeyboardEvent(type, init);
+            // Legacy fields are not in KeyboardEventInit on every engine; an editor
+            // that reads keyCode/which (rather than key/code) still gets the number.
+            try {
+                Object.defineProperty(event, "keyCode", { get: () => spec.keyCode });
+                Object.defineProperty(event, "which", { get: () => spec.keyCode });
+                Object.defineProperty(event, "charCode", { get: () => (type === "keypress" ? spec.charCode : 0) });
+            } catch (e) {
+                // The init dict's own fields remain; nothing is claimed about keyCode.
+            }
+            return event;
+        };
+        const counts = { keydown: 0, keypress: 0, keyup: 0 };
+        let prevented = false;
+        for (let i = 0; i < spec.repeat; i++) {
+            if (typeof sink.dispatchEvent !== "function") {
+                return Object.assign({}, identity, { error: "the key target cannot receive events" });
+            }
+            const down = make("keydown");
+            if (sink.dispatchEvent(down) === false) prevented = true;
+            counts.keydown += 1;
+            if (!prevented && spec.keypress) {
+                const press = make("keypress");
+                if (sink.dispatchEvent(press) === false) prevented = true;
+                counts.keypress += 1;
+            }
+            sink.dispatchEvent(make("keyup"));
+            counts.keyup += 1;
+        }
+        const after = readable(sink);
+        const changed = before === null || after === null ? null : before !== after;
+        return Object.assign({}, identity, {
+            dispatched: true,
+            synthetic: true,
+            event_trusted: false,
+            key: spec.key,
+            code: spec.code,
+            mods: spec.mods,
+            repeat: spec.repeat,
+            keydown: counts.keydown,
+            keypress: counts.keypress,
+            keyup: counts.keyup,
+            default_prevented: prevented,
+            text_changed: changed,
+            effect: changed === true ? "text_changed" : "not_observed",
+            target: {
+                ref: ${ref ? JSON.stringify("e" + (ref.index + 1) + "-" + ref.snapshot) : "null"},
+                tag: String((target.localName || "").toLowerCase()),
+                focused: true,
+            },
+            connected: target.isConnected !== false,
+            key_note: "synthetic KeyboardEvents (isTrusted false): no person's keystroke was delivered, no separate modifier key events were sent, and a page that requires trusted input will ignore them; default_prevented means a listener canceled the event, not that an editor accepted the key",
         });`,
     );
 }
