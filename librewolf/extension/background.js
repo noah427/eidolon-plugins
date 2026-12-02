@@ -668,7 +668,7 @@ async function runTabs(id) {
         });
     reply(id, null, true, {
         tabs: listed,
-        note: "an inventory of this browser's tabs — title and id, whether each one is enabled, and (opened_from) the tab a popup or a target=_blank link came from — and nothing more: listing a tab enables nothing, reads nothing, and grants nothing. A tab a page opened is its own tab: the opener's click, and the site permission that click asked for, do not extend to it. To enable it, click the extension's toolbar button on the popup itself — a popup window has its own toolbar, and the button is there. A popup that is not in this list is in another window.",
+        note: "an inventory of this browser's tabs — title and id, whether each one is enabled, and (opened_from) the tab a popup or a target=_blank link came from — and nothing more: listing a tab enables nothing, reads nothing, and grants nothing. A tab a page opened is its own tab: the opener's click, and the site permission that click asked for, do not extend to it. To enable it, click the extension's toolbar button on the popup itself, when that popup has a toolbar showing the button. This query already covers every window, so a popup that is absent from this list is not hidden in another one: it may have no toolbar (a window.open features string such as toolbar=no), it may be a private-window tab this extension is not allowed to see, or it may not exist any more.",
     });
 }
 
@@ -989,6 +989,19 @@ async function runScreenshot(id, entry, args) {
     if (region && region.error) {
         return reply(id, entry, false, null, region.error);
     }
+    // A ref is the other way to name what to capture: the element's own rectangle, after
+    // scrolling it into view. One area, named one way — a region and a ref together would
+    // leave the caller unsure which one the bytes are of.
+    let ref = null;
+    if (args.ref !== undefined && args.ref !== null && args.ref !== "") {
+        ref = refOf(args.ref);
+        if (ref === null) {
+            return reply(id, entry, false, null, "screenshot's ref must be " + REF_HINT);
+        }
+    }
+    if (region && ref) {
+        return reply(id, entry, false, null, "screenshot names one area: a ref or a region, not both; nothing was captured");
+    }
     const stale = () => enabled.get(entry.tab_id) !== entry;
     const activeIn = async (windowId) => {
         try {
@@ -1044,6 +1057,22 @@ async function runScreenshot(id, entry, args) {
         return reply(id, entry, false, null, "this tab's enablement changed while its document was being checked; nothing was captured");
     }
 
+    // With a ref, the target is brought into view first, in the document this request
+    // names. The injection returns the rectangle that is actually visible (clipped to the
+    // viewport), whether anything is drawn over it, and the viewport the capture will be
+    // measured against. The scroll is an await like any other, so the checks below run
+    // again after it and again after the capture.
+    let target = null;
+    if (ref) {
+        const got = await inject(entry, targetRectCode(entry, ref, true), "screenshot", true);
+        if (!got.ok) return reply(id, entry, false, null, got.error);
+        if (got.page.error) return reply(id, entry, false, null, String(got.page.error));
+        target = got.page;
+        if (stale()) {
+            return reply(id, entry, false, null, "this tab's enablement changed while the target was being brought into view; nothing was captured");
+        }
+    }
+
     let data = null;
     try {
         data = await browser.tabs.captureVisibleTab(tab.windowId, { format: "png" });
@@ -1057,32 +1086,39 @@ async function runScreenshot(id, entry, args) {
         );
     }
 
-    // A region is honoured here, after the capture and before the re-checks below: the crop
-    // is drawn by the browser's own canvas, and the viewport it is measured against is read
-    // from the document this request names. Every check below is then re-run on the cropped
-    // result, so a change during either await still fails closed.
+    // A region or a ref is honoured here, after the capture and before the re-checks below:
+    // the crop is drawn by the browser's own canvas, and the viewport it is measured against
+    // is the one the document reported for this request. Every check below is then re-run on
+    // the cropped result, so a change during either await still fails closed.
     let image = data;
     let regionOut = null;
-    if (region) {
-        const vp = await inject(entry, viewportCode(), "screenshot");
-        if (!vp.ok) return reply(id, entry, false, null, vp.error);
-        if (vp.page.error) return reply(id, entry, false, null, String(vp.page.error));
-        const vw = Number(vp.page.width);
-        const vh = Number(vp.page.height);
-        if (!Number.isFinite(vw) || !Number.isFinite(vh) || region.x + region.w > vw || region.y + region.h > vh) {
+    let pixelScale = null;
+    if (region || ref) {
+        let area = region;
+        let viewport = target ? target.viewport : null;
+        if (region) {
+            const vp = await inject(entry, viewportCode(), "screenshot");
+            if (!vp.ok) return reply(id, entry, false, null, vp.error);
+            if (vp.page.error) return reply(id, entry, false, null, String(vp.page.error));
+            viewport = { width: vp.page.width, height: vp.page.height, dpr: vp.page.dpr };
+        }
+        const vw = Number(viewport.width);
+        const vh = Number(viewport.height);
+        if (!Number.isFinite(vw) || !Number.isFinite(vh) || area.x + area.w > vw || area.y + area.h > vh) {
             return reply(
                 id,
                 entry,
                 false,
                 null,
-                "region " + region.x + "," + region.y + " " + region.w + "x" + region.h +
-                    " does not fit the tab's viewport (" + vw + "x" + vh + " CSS pixels); scroll it into view with librewolf_scroll, or name a region inside the viewport — nothing was captured",
+                (ref ? "the visible part of " + String(args.ref) : "region " + area.x + "," + area.y + " " + area.w + "x" + area.h) +
+                    " does not fit the tab's viewport (" + vw + "x" + vh + " CSS pixels); nothing was captured",
             );
         }
-        const cropped = await cropPng(data, region, vp.page.dpr);
+        const cropped = await cropPng(data, area, viewport);
         if (cropped.error) return reply(id, entry, false, null, cropped.error);
         image = cropped.data;
-        regionOut = { x: region.x, y: region.y, w: region.w, h: region.h };
+        regionOut = { x: area.x, y: area.y, w: area.w, h: area.h };
+        pixelScale = cropped.scale;
     }
 
     // Everything again, because an await is a window: an enablement can end, the operator
@@ -1112,6 +1148,48 @@ async function runScreenshot(id, entry, args) {
     if (!(await sameDocument())) {
         return reply(id, entry, false, null, "the document changed while the picture was being taken, so it may be of another document; nothing is returned");
     }
+    // The target is measured again, without scrolling, after the pixels were read. A rect
+    // that moved — a lazy image landing, a sticky header pushing the page, an animation —
+    // means the crop may no longer be the element it is named for, so it is refused.
+    if (ref) {
+        const again = await inject(entry, targetRectCode(entry, ref, false), "screenshot");
+        if (!again.ok) return reply(id, entry, false, null, again.error);
+        if (again.page.error) return reply(id, entry, false, null, String(again.page.error));
+        const a = again.page.rect;
+        const b = target.rect;
+        const v1 = target.viewport;
+        const v2 = again.page.viewport;
+        if (v2.width !== v1.width || v2.height !== v1.height) {
+            return reply(
+                id,
+                entry,
+                false,
+                null,
+                "the viewport changed while the picture was being taken (" + v1.width + "x" + v1.height + " became " + v2.width + "x" + v2.height +
+                    " CSS pixels), so the crop is measured against the wrong one; nothing is returned",
+            );
+        }
+        const moved = ["x", "y", "w", "h"].some((k) => Math.abs(Number(a[k]) - Number(b[k])) > 1);
+        if (moved) {
+            return reply(
+                id,
+                entry,
+                false,
+                null,
+                "the target moved while the picture was being taken (" + b.x + "," + b.y + " " + b.w + "x" + b.h +
+                    " became " + a.x + "," + a.y + " " + a.w + "x" + a.h + "); the crop would not be of the element the ref names, so nothing is returned",
+            );
+        }
+        if (again.page.occluded !== target.occluded) {
+            return reply(
+                id,
+                entry,
+                false,
+                null,
+                "what is drawn over the target changed while the picture was being taken; the crop may be of another element, so nothing is returned",
+            );
+        }
+    }
     if (stale()) {
         return reply(id, entry, false, null, "this tab's enablement changed while its document was being re-checked after the capture; nothing is returned");
     }
@@ -1123,6 +1201,15 @@ async function runScreenshot(id, entry, args) {
         url: entry.url,
         image: image,
         region: regionOut,
+        // What the crop was measured against: the browser's bitmap is in device pixels and
+        // its scale is MEASURED from the bitmap against the viewport in CSS pixels, not
+        // assumed from devicePixelRatio. Reported so a reader can check the arithmetic.
+        pixel_scale: pixelScale,
+        // For a ref: the element the crop is of, and whether anything was drawn over the
+        // part of it that was captured. `visible_fraction` is of sampled points, not pixels.
+        ref: ref === null ? null : String(args.ref),
+        occluded: target ? target.occluded : null,
+        visible_fraction: target ? target.visible_fraction : null,
         untrusted: true,
     });
 }
@@ -1178,6 +1265,23 @@ async function runDownload(id, entry, args) {
             null,
             "that url does not start on " + entry.origin + ", the origin this tab is enabled on; a download is requested with this browser's own cookies, so a url beginning somewhere else is refused",
         );
+    }
+    // An embedded username/password is not part of an origin, so the check above passes for
+    // `https://user:pass@example.test/...`; the request would carry those credentials and
+    // the browser would keep them in the download's own record. Refused, by url or by ref.
+    try {
+        const parsed = new URL(url);
+        if (parsed.username || parsed.password) {
+            return reply(
+                id,
+                entry,
+                false,
+                null,
+                "that url carries a username or password; a download is refused rather than sending credentials the browser would record",
+            );
+        }
+    } catch (e) {
+        return reply(id, entry, false, null, "that url cannot be parsed; nothing was downloaded");
     }
     let granted = false;
     try {
@@ -2413,6 +2517,12 @@ function downloadTargetCode(entry, ref) {
         if (target.protocol !== "http:" && target.protocol !== "https:") {
             return Object.assign({}, identity, { error: "element ${label} points at a " + target.protocol + " address; only http(s) is downloaded" });
         }
+        // Credentials embedded in an address are not part of an origin, so the origin check
+        // below would let them through; a download would send them and write them into the
+        // browser's own download record. Refused for the same reason a foreign origin is.
+        if (target.username || target.password) {
+            return Object.assign({}, identity, { error: "element ${label} carries a username or password in its address; a download is refused rather than sending credentials the browser would record" });
+        }
         if (target.origin !== new URL(location.href).origin) {
             return Object.assign({}, identity, { error: "element ${label} points at another origin (" + target.origin + "); a download is requested with this browser\\'s own cookies, so only the enabled tab\\'s own origin is used" });
         }
@@ -2420,9 +2530,81 @@ function downloadTargetCode(entry, ref) {
     );
 }
 
+/// The ref's element, scrolled into view when `scroll` is true, and the rectangle that is
+/// actually visible: the element's own border box clipped to the viewport, in whole CSS
+/// pixels. The same run says whether another element is drawn over it, because a crop of an
+/// occluded target is a picture of the occluder under the target's name.
+///
+/// Occlusion is sampled on a 5x5 grid inside the clipped rectangle, and the centre must be
+/// the target (or one of its descendants) or nothing is captured. `pointer-events: none`
+/// makes hit-testing unable to see the element at all, so there the check is reported as
+/// `null` instead of being faked either way. Nothing about the page's text is read.
+function targetRectCode(entry, ref, scroll) {
+    const label = "e" + (ref.index + 1) + "-" + ref.snapshot;
+    return actionCode(
+        entry,
+        `${refLookup(ref.index, label, ref.snapshot)}        const where = ${JSON.stringify(label)};
+        const style = window.getComputedStyle(el);
+        if (!style || style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse" || Number(style.opacity) === 0) {
+            return Object.assign({}, identity, { error: "element " + where + " is not rendered (display, visibility or opacity), so there is no rectangle to capture; take a fresh outline" });
+        }
+        const before = el.getBoundingClientRect();
+        if (!(before.width > 0) || !(before.height > 0)) {
+            return Object.assign({}, identity, { error: "element " + where + " has no area on screen, so there is nothing to capture" });
+        }
+        if (${scroll === true} && typeof el.scrollIntoView === "function") {
+            // A target taller than the viewport is aligned to its top so that its first
+            // screenful is what is captured; anything smaller is centred.
+            el.scrollIntoView({ block: before.height > window.innerHeight ? "start" : "center", inline: "center", behavior: "instant" });
+        }
+        const r = el.getBoundingClientRect();
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const left = Math.max(0, r.left);
+        const top = Math.max(0, r.top);
+        const right = Math.min(vw, r.right);
+        const bottom = Math.min(vh, r.bottom);
+        const x = Math.max(0, Math.floor(left));
+        const y = Math.max(0, Math.floor(top));
+        const w = Math.min(vw, Math.ceil(right)) - x;
+        const h = Math.min(vh, Math.ceil(bottom)) - y;
+        if (!(right > left) || !(bottom > top) || w < 1 || h < 1) {
+            return Object.assign({}, identity, { error: "element " + where + " is outside the viewport after scrolling (its rectangle is " + Math.round(r.left) + "," + Math.round(r.top) + " " + Math.round(r.width) + "x" + Math.round(r.height) + ", and the viewport is " + vw + "x" + vh + " CSS pixels); nothing was captured" });
+        }
+        const pointer = style.pointerEvents;
+        let hits = 0;
+        let total = 0;
+        let cover = "";
+        if (pointer !== "none") {
+            for (let i = 0; i < 5; i += 1) {
+                for (let j = 0; j < 5; j += 1) {
+                    const px = Math.min(vw - 1, Math.max(0, x + (w * (i + 0.5)) / 5));
+                    const py = Math.min(vh - 1, Math.max(0, y + (h * (j + 0.5)) / 5));
+                    const hit = document.elementFromPoint(px, py);
+                    total += 1;
+                    if (hit && (hit === el || el.contains(hit))) hits += 1;
+                    else if (!cover && hit) cover = String(hit.localName || "another element");
+                }
+            }
+            const cx = Math.min(vw - 1, Math.max(0, x + w / 2));
+            const cy = Math.min(vh - 1, Math.max(0, y + h / 2));
+            const centre = document.elementFromPoint(cx, cy);
+            if (!centre || !(centre === el || el.contains(centre))) {
+                return Object.assign({}, identity, { error: "element " + where + " is covered at its centre by " + (centre ? String(centre.localName || "another element") : "nothing hit-testable") + (cover && cover !== (centre && centre.localName) ? " (the sampled points are covered by " + cover + ")" : "") + "; the crop would be of that, not of the target, so nothing was captured — close the overlay or capture the whole viewport instead" });
+            }
+        }
+        return Object.assign({}, identity, {
+            rect: { x: x, y: y, w: w, h: h },
+            viewport: { width: vw, height: vh, dpr: window.devicePixelRatio || 1 },
+            occluded: pointer === "none" ? null : hits < total,
+            visible_fraction: pointer === "none" ? null : hits / total,
+        });`,
+    );
+}
+
 /// What the tab's viewport is, as CSS pixels, so a region can be checked against it before
-/// anything is cropped. `devicePixelRatio` comes along because the captured PNG is in device
-/// pixels: the crop has to be scaled by it, or a region on a HiDPI screen is a quarter of it.
+/// anything is cropped. `devicePixelRatio` comes along as the page's own report; the crop
+/// measures the bitmap instead of trusting it.
 function viewportCode() {
     return `(() => {
         const identity = ${IDENTITY};
@@ -2463,22 +2645,49 @@ function regionOf(v) {
     return { x: x, y: y, w: w, h: h };
 }
 
-/// Crop a captured PNG data URL to `region` CSS pixels. The drawing is the browser's — an
-/// `OffscreenCanvas` and an image bitmap — so the pixels are decoded by the same engine that
-/// produced them; this function's own arithmetic is the scaling by `dpr`, and a browser
-/// without those APIs is refused rather than handed the whole viewport under a region's name.
-async function cropPng(dataUrl, region, dpr) {
+/// Crop a captured PNG data URL to `region` CSS pixels, measured against `viewport`: the
+/// viewport's size in CSS pixels and the page's `devicePixelRatio`.
+///
+/// The drawing is the browser's — an `OffscreenCanvas` and an image bitmap — so the pixels are
+/// decoded by the same engine that produced them. The scale is MEASURED from the decoded
+/// bitmap against the viewport rather than assumed to be `dpr`: `captureVisibleTab` can return
+/// a bitmap rounded to whole device pixels, and fractional scaling or zoom can make its size
+/// differ from `innerWidth * devicePixelRatio`. Using `dpr` there crops the wrong rectangle, or
+/// past the edge of the bitmap. A browser without these APIs is refused rather than handed the
+/// whole viewport under a region's name.
+async function cropPng(dataUrl, region, viewport) {
     if (typeof createImageBitmap !== "function" || typeof OffscreenCanvas !== "function") {
         return { error: "this browser cannot crop a capture (no createImageBitmap or OffscreenCanvas), so a region cannot be honoured here; nothing is returned rather than the whole viewport under a region's name" };
     }
-    const scale = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
-    const sx = Math.round(region.x * scale);
-    const sy = Math.round(region.y * scale);
-    const sw = Math.max(1, Math.round(region.w * scale));
-    const sh = Math.max(1, Math.round(region.h * scale));
+    const vw = Number(viewport && viewport.width);
+    const vh = Number(viewport && viewport.height);
+    if (!Number.isFinite(vw) || !Number.isFinite(vh) || vw < 1 || vh < 1) {
+        return { error: "the viewport the crop is measured against is not a size; nothing is returned" };
+    }
+    if (region.x + region.w > vw || region.y + region.h > vh) {
+        return { error: "the region " + region.x + "," + region.y + " " + region.w + "x" + region.h + " does not fit the viewport (" + vw + "x" + vh + " CSS pixels); nothing is returned" };
+    }
     try {
         const blob = await (await fetch(dataUrl)).blob();
         const bitmap = await createImageBitmap(blob);
+        if (!(bitmap.width > 0) || !(bitmap.height > 0)) {
+            return { error: "the captured bitmap has no pixels; nothing is returned" };
+        }
+        // MEASURED, per axis: rounding and fractional scaling can differ between them.
+        const scaleX = bitmap.width / vw;
+        const scaleY = bitmap.height / vh;
+        // A bitmap that is not roughly the viewport's shape is not a picture of the viewport,
+        // and a crop of it would be of an unknown rectangle. Refuse rather than guess.
+        if (Math.abs(scaleX - scaleY) > Math.max(0.02, 2 / Math.max(vw, vh))) {
+            return { error: "the captured bitmap (" + bitmap.width + "x" + bitmap.height + ") is not the shape of the viewport (" + vw + "x" + vh + "), so a crop of it would be of an unknown rectangle; nothing is returned" };
+        }
+        const sx = Math.max(0, Math.min(bitmap.width - 1, Math.round(region.x * scaleX)));
+        const sy = Math.max(0, Math.min(bitmap.height - 1, Math.round(region.y * scaleY)));
+        const sw = Math.max(1, Math.min(bitmap.width - sx, Math.round(region.w * scaleX)));
+        const sh = Math.max(1, Math.min(bitmap.height - sy, Math.round(region.h * scaleY)));
+        if (sx + sw > bitmap.width || sy + sh > bitmap.height) {
+            return { error: "the region " + region.x + "," + region.y + " " + region.w + "x" + region.h + " falls outside the captured bitmap (" + bitmap.width + "x" + bitmap.height + " device pixels); nothing is returned" };
+        }
         const canvas = new OffscreenCanvas(sw, sh);
         const ctx = canvas.getContext("2d");
         if (!ctx) return { error: "this browser gave no 2D canvas to crop the capture with; nothing is returned" };
@@ -2490,7 +2699,7 @@ async function cropPng(dataUrl, region, dpr) {
             reader.onerror = () => reject(reader.error);
             reader.readAsDataURL(cropped);
         });
-        return { data: data };
+        return { data: data, scale: { x: scaleX, y: scaleY } };
     } catch (e) {
         return { error: "the capture could not be cropped to that region: " + (e && e.message ? e.message : e) };
     }

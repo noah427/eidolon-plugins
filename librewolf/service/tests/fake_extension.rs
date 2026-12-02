@@ -1146,6 +1146,54 @@ fn a_screenshot_region_is_carried_echoed_and_a_malformed_one_is_refused() {
 }
 
 #[test]
+fn a_screenshot_by_ref_carries_the_ref_and_echoes_the_rect_the_extension_cropped() {
+    let mut host = Host::start();
+    host.hello();
+    host.enabled(1, "https://example.com/a", 100.0);
+    host.wait_enabled();
+
+    let dir = private_shot_dir();
+    let path = dir.join("by-ref.png");
+    let body = screenshot_call(
+        &mut host,
+        json!({"tab_id": 7, "path": path.to_string_lossy(), "ref": "e3-abcd1234"}),
+        json!({"tab_id": 7, "url": "https://example.com/a", "image": ONE_PIXEL_PNG,
+               "ref": "e3-abcd1234",
+               // The rectangle is the extension's — the element's own, after scrolling and
+               // clipping to the viewport — not one the caller could have computed.
+               "region": {"x": 8, "y": 316, "w": 120, "h": 80},
+               "pixel_scale": {"x": 2, "y": 2},
+               "occluded": false, "visible_fraction": 1}),
+    );
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["ok"], json!(true), "{body}");
+    assert_eq!(v["result"]["ref"], json!("e3-abcd1234"), "{body}");
+    assert_eq!(v["result"]["region"], json!({"x": 8, "y": 316, "w": 120, "h": 80}), "{body}");
+    assert_eq!(v["result"]["pixel_scale"], json!({"x": 2, "y": 2}), "{body}");
+    assert_eq!(v["result"]["occluded"], json!(false), "{body}");
+    assert!(std::fs::metadata(&path).is_ok(), "the cropped capture was written where it was named");
+
+    // A ref and a region together name two areas; a malformed ref names none. Neither
+    // becomes a command for the extension.
+    let both = host.call(
+        "screenshot",
+        json!({"tab_id": 7, "path": path.to_string_lossy(), "ref": "e3-abcd1234",
+               "region": {"x": 0, "y": 0, "w": 10, "h": 10}}),
+    );
+    assert_eq!(both["ok"], json!(false), "{both}");
+    assert!(both["error"].as_str().unwrap().contains("not both"), "{both}");
+    for bad in [json!("e0-abcd1234"), json!("e3-ABCD1234"), json!("3-abcd1234"), json!(3)] {
+        let refused = host.call("screenshot", json!({"tab_id": 7, "ref": bad}));
+        assert_eq!(refused["ok"], json!(false), "{refused}");
+        assert!(refused["error"].as_str().unwrap().contains("ref"), "{refused}");
+    }
+    assert!(
+        host.inbox.try_recv().is_err(),
+        "a refused ref must not become a command for the extension"
+    );
+}
+
+#[test]
 fn a_tab_record_says_which_tab_it_was_opened_from() {
     let mut host = Host::start();
     host.hello();
