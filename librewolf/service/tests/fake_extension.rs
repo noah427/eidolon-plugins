@@ -781,7 +781,8 @@ fn the_form_ops_carry_their_arguments_to_the_extension() {
     assert_eq!(v["ok"], json!(true), "{body}");
     assert_eq!(v["result"]["reached"], json!(true), "{body}");
 
-    // submit: the ref travels, and the answer says the dispatch happened — not an effect.
+    // submit: the ref travels, and the observed outcome the extension computed is carried
+    // through whole — the host neither narrows nor reinterprets it.
     let port = host.port;
     let token = host.token.clone();
     let caller = std::thread::spawn(move || {
@@ -805,13 +806,29 @@ fn the_form_ops_carry_their_arguments_to_the_extension() {
     host.send(
         json!({"v": 2, "type": "result", "id": id, "ok": true, "tab_id": 7,
                      "generation": 1, "time_origin": 100.0, "nonce": "nonce-of-generation-1",
-                     "result": {"ref": "e3-ghi789", "dispatched": true, "effect": "not_observed"}}),
+                     "result": {"ref": "e3-ghi789", "url": "http://example.test/form",
+                                "dispatched": true, "outcome": "blocked", "reason": "submit_handler_prevented",
+                                "observed": {"window": "same_task",
+                                             "submit": {"event_fired": true, "default_prevented": true,
+                                                        "invalid_events": 0, "navigation_possible": false},
+                                             "mutations": {"available": true, "count": 0, "capped": false, "changed": false}}}}),
     );
     let (_, body) = caller.join().unwrap();
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["ok"], json!(true), "{body}");
     assert_eq!(v["result"]["dispatched"], json!(true), "{body}");
-    assert_eq!(v["result"]["effect"], json!("not_observed"), "{body}");
+    assert_eq!(v["result"]["outcome"], json!("blocked"), "{body}");
+    assert_eq!(v["result"]["reason"], json!("submit_handler_prevented"), "{body}");
+    assert_eq!(
+        v["result"]["observed"]["submit"]["navigation_possible"],
+        json!(false),
+        "{body}"
+    );
+    assert_eq!(
+        v["result"]["observed"]["mutations"]["changed"],
+        json!(false),
+        "{body}"
+    );
 }
 
 /// A private directory for a screenshot test: the host refuses to write into a directory
