@@ -1725,6 +1725,109 @@ fn an_extension_refusal_reaches_the_caller_with_its_reason() {
 }
 
 #[test]
+fn structure_passes_geometry_viewport_and_actionable_through() {
+    let mut host = Host::start();
+    host.hello();
+    host.enabled(1, "https://example.com/a", 100.0);
+    host.wait_enabled();
+
+    let port = host.port;
+    let token = host.token.clone();
+    let caller = std::thread::spawn(move || {
+        request(
+            port,
+            "POST",
+            "/call",
+            Some(&token),
+            Some(&json!({"method": "structure", "args": {"tab_id": 7}}).to_string()),
+        )
+    });
+    let cmd = host.command();
+    assert_eq!(cmd["op"], json!("structure"));
+    let id = cmd["id"].as_u64().unwrap();
+    host.send(json!({"v": 2, "type": "result", "id": id, "ok": true, "tab_id": 7,
+                     "generation": 1, "time_origin": 100.0, "nonce": "nonce-of-generation-1",
+                     "result": {"url": "https://example.com/a", "title": "A page",
+                                "viewport": {"width": 800, "height": 600, "dpr": 2, "scroll_x": 0, "scroll_y": 40},
+                                "nodes": [
+                                    {"ref": "e1-abcd1234", "role": "button", "role_source": "native",
+                                     "tag": "button", "name": "Buy", "depth": 1, "actionable": true,
+                                     "rect": {"x": 10, "y": 20, "w": 100, "h": 30},
+                                     "in_viewport": true, "hit": "self", "occluded": false,
+                                     "destination": {"scheme": "https", "href": "https://example.com/checkout",
+                                                     "same_origin": true, "query": true, "credentials": false,
+                                                     "fragment": false}}
+                                ],
+                                "truncated": false}}));
+    let (status, body) = caller.join().unwrap();
+    assert_eq!(status, 200);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["ok"], json!(true));
+    // Everything the outline added survives the host, which passes it through and does
+    // not invent a rect, a hit, a destination or an actionable flag of its own.
+    assert_eq!(v["result"]["viewport"]["dpr"], json!(2));
+    assert_eq!(v["result"]["nodes"][0]["actionable"], json!(true));
+    assert_eq!(v["result"]["nodes"][0]["rect"]["w"], json!(100));
+    assert_eq!(v["result"]["nodes"][0]["hit"], json!("self"));
+    assert_eq!(v["result"]["nodes"][0]["destination"]["href"], json!("https://example.com/checkout"));
+    assert!(
+        v["result"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("actionable"),
+        "{v}"
+    );
+}
+
+#[test]
+fn prepare_pointer_is_dispatched_with_the_ref_and_passes_the_handoff_through() {
+    let mut host = Host::start();
+    host.hello();
+    host.enabled(1, "https://example.com/a", 100.0);
+    host.wait_enabled();
+
+    let port = host.port;
+    let token = host.token.clone();
+    let caller = std::thread::spawn(move || {
+        request(
+            port,
+            "POST",
+            "/call",
+            Some(&token),
+            Some(
+                &json!({"method": "prepare_pointer", "args": {"tab_id": 7, "ref": "e1-abcd1234"}})
+                    .to_string(),
+            ),
+        )
+    });
+    let cmd = host.command();
+    assert_eq!(cmd["op"], json!("prepare_pointer"));
+    assert_eq!(cmd["tab_id"], json!(7));
+    assert_eq!(cmd["args"]["ref"], json!("e1-abcd1234"));
+    let id = cmd["id"].as_u64().unwrap();
+    host.send(json!({"v": 2, "type": "result", "id": id, "ok": true, "tab_id": 7,
+                     "generation": 1, "time_origin": 100.0, "nonce": "nonce-of-generation-1",
+                     "result": {"ref": "e1-abcd1234", "tag": "div", "ready": true, "reason": null,
+                                "rect": {"x": 10, "y": 10, "w": 120, "h": 30},
+                                "point": {"x": 70, "y": 25},
+                                "in_viewport": true, "hit": "self", "occluded": false,
+                                "viewport": {"width": 800, "height": 600, "dpr": 2, "scroll_x": 0, "scroll_y": 40},
+                                "coordinate_space": "viewport_css_px",
+                                "device_px": {"x": 140, "y": 50},
+                                "handoff": {"for": "desktop_pointer", "point_space": "content viewport layout pixels (CSS px, unscaled)", "content_origin_unknown": true}}}));
+    let (status, body) = caller.join().unwrap();
+    assert_eq!(status, 200);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["ok"], json!(true));
+    assert_eq!(v["result"]["ready"], json!(true));
+    assert_eq!(v["result"]["point"]["x"], json!(70));
+    assert_eq!(v["result"]["coordinate_space"], json!("viewport_css_px"));
+    assert_eq!(v["result"]["handoff"]["content_origin_unknown"], json!(true));
+    // The host does not claim an activation it did not perform.
+    assert_eq!(v["result"]["dispatched"], json!(false));
+}
+
+#[test]
 fn detach_clears_the_record_even_when_the_extension_refuses() {
     let mut host = Host::start();
     host.hello();

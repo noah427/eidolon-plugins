@@ -629,6 +629,7 @@ async function onCommand(msg) {
     if (op === "watch_sample") return runWatchSample(id, entry, msg.args || {});
     if (op === "read") return runRead(id, entry, msg.args || {});
     if (op === "structure") return runStructure(id, entry, msg.args || {});
+    if (op === "prepare_pointer") return runPreparePointer(id, entry, msg.args || {});
     if (op === "field_value") return runFieldValue(id, entry, msg.args || {});
     if (op === "click") return runClick(id, entry, msg.args || {});
     if (op === "type") return runType(id, entry, msg.args || {});
@@ -721,6 +722,7 @@ async function runStructure(id, entry, args) {
         url: got.page.href,
         title: got.page.title,
         nodes: got.page.nodes || [],
+        viewport: got.page.viewport || null,
         truncated: !!got.page.truncated,
     });
 }
@@ -813,6 +815,41 @@ async function runClick(id, entry, args) {
         untrusted: true,
     };
     if (typeof got.page.reason === "string") out.reason = got.page.reason;
+    reply(id, entry, true, out);
+}
+
+async function runPreparePointer(id, entry, args) {
+    const ref = refOf(args.ref);
+    if (ref === null) {
+        return reply(id, entry, false, null, "prepare_pointer needs " + REF_HINT + "; " + JSON.stringify(String(args.ref)) + " is not one");
+    }
+    const got = await inject(entry, preparePointerCode(entry, ref), "prepare_pointer");
+    if (!got.ok) return reply(id, entry, false, null, got.error);
+    if (got.page.error) return reply(id, entry, false, null, String(got.page.error));
+    noteLiveUrl(entry, got.page.href);
+    const out = {
+        tab_id: entry.tab_id,
+        ref: String(args.ref),
+        url: got.page.href,
+        tag: got.page.tag,
+        rect: got.page.rect || null,
+        point: got.page.point || null,
+        in_viewport: got.page.in_viewport === true,
+        hit: got.page.hit || null,
+        occluded: got.page.occluded === true,
+        ready: got.page.ready === true,
+        reason: got.page.reason || null,
+        viewport: got.page.viewport || null,
+        // The point is in the content viewport's CSS pixels, never claimed to be a
+        // screen coordinate: the desktop session has to add the content origin.
+        coordinate_space: "viewport_css_px",
+        device_px: got.page.device_px || null,
+        handoff: got.page.handoff || null,
+        // Nothing was activated, focused, scrolled or changed by this call.
+        dispatched: false,
+        untrusted: true,
+    };
+    if (got.page.by) out.by = got.page.by;
     reply(id, entry, true, out);
 }
 
@@ -1436,14 +1473,15 @@ async function inject(entry, code, what, acting) {
         if (!(await holdsOrigin(entry.pattern))) {
             revoke(entry.tab_id, "the site permission for " + entry.pattern + " is not held any more", entry.url);
         }
-        return { ok: false, error: why };
+        return { ok: false, kind: "unreachable", error: why };
     }
     if (!value || typeof value !== "object") {
-        return { ok: false, error: "the page returned nothing; nothing from it is returned" };
+        return { ok: false, kind: "empty", error: "the page returned nothing; nothing from it is returned" };
     }
     if (value.stale === true) {
         return {
             ok: false,
+            kind: "stale",
             error: "the document changed: this request was issued for another document than the one the tab has now, and nothing ran",
         };
     }
@@ -1456,12 +1494,14 @@ async function inject(entry, code, what, acting) {
     ) {
         return {
             ok: false,
+            kind: "document_changed",
             error: "the document changed while this " + what + " was in flight; nothing from it is returned",
         };
     }
     if (enabled.get(entry.tab_id) !== entry) {
         return {
             ok: false,
+            kind: "enablement_changed",
             error: acting
                 ? "this tab's enablement changed while the " +
                   what +
@@ -1649,6 +1689,7 @@ function structureCode(maxNodes) {
         table.nonce = identity.nonce;
         table.snapshot = "s" + Math.random().toString(36).slice(2, 10);
         table.els.length = 0;
+        const refs = new WeakMap();
         let visited = 0;
         const collapse = (s) => String(s === undefined || s === null ? "" : s)
             .replace(/\\s+/g, " ").trim().slice(0, 120);
@@ -1662,50 +1703,111 @@ function structureCode(maxNodes) {
             return true;
         };
 
-        const label = (el) => {
+        // ---- names -----------------------------------------------------------
+        // A name is a label a person could read, never a value.
+        const nameOf = (el) => {
             const tag = (el.localName || "").toLowerCase();
             let out = "";
             if (el.getAttribute) {
-                out = el.getAttribute("aria-label")
-                    || el.getAttribute("alt")
-                    || el.getAttribute("title")
-                    || el.getAttribute("placeholder")
-                    || "";
+                out = el.getAttribute("aria-label") || "";
+                if (!out) {
+                    const by = (el.getAttribute("aria-labelledby") || "").trim();
+                    const ids = by ? by.split(/\\s+/).slice(0, 4) : [];
+                    const parts = [];
+                    for (let i = 0; i < ids.length; i++) {
+                        let node = null;
+                        try { node = document.getElementById(ids[i]); } catch (e) { node = null; }
+                        if (node && typeof node.innerText === "string") parts.push(node.innerText);
+                    }
+                    out = parts.join(" ");
+                }
+                if (!out) {
+                    out = el.getAttribute("alt") || el.getAttribute("title") || el.getAttribute("placeholder") || "";
+                }
             }
             // What a person sees beside the control beats the developer's name attribute.
             if (!out && el.labels && el.labels.length) out = el.labels[0].innerText || "";
             if (!out && el.getAttribute) out = el.getAttribute("name") || "";
-            // Not for a textarea or a select: their innerText is what a person
-            // typed or chose, which is a value however it is spelled.
-            if (!out && tag !== "textarea" && tag !== "select" && el.innerText) out = el.innerText;
+            // Not for a textarea or a select: their innerText is what a person typed or
+            // chose, which is a value however it is spelled. Not for a contenteditable
+            // either: its rendered text is what has been typed into it.
+            const valueBearing = tag === "textarea" || tag === "select" || el.isContentEditable === true;
+            if (!out && !valueBearing && el.innerText) out = el.innerText;
             return collapse(out);
         };
 
-        const roleOf = (el) => {
+        // ---- roles, including the ones nothing declares -----------------------
+        const NATIVE_ROLES = {
+            a: "link", area: "link", button: "button", select: "select", textarea: "textarea",
+            form: "form", nav: "navigation", main: "main", header: "banner", footer: "contentinfo",
+            img: "img", summary: "summary", details: "details", dialog: "dialog",
+        };
+        const ARIA_STATE_ATTRS = [
+            "aria-expanded", "aria-pressed", "aria-checked", "aria-selected",
+            "aria-haspopup", "aria-current", "aria-disabled", "aria-required", "aria-readonly",
+        ];
+
+        const signalsOf = (el, style) => {
+            const out = [];
+            if (el.getAttribute) {
+                if (el.hasAttribute("onclick") || el.hasAttribute("onmousedown") || el.hasAttribute("onpointerdown")) {
+                    out.push("handler");
+                }
+                for (let i = 0; i < 5; i++) {
+                    if (el.hasAttribute(ARIA_STATE_ATTRS[i])) { out.push("aria-state"); break; }
+                }
+                if (el.getAttribute("role")) out.push("role");
+            }
+            let tab = -1;
+            try { tab = typeof el.tabIndex === "number" ? el.tabIndex : -1; } catch (e) { tab = -1; }
+            if (tab >= 0) out.push("focusable");
+            if (el.isContentEditable === true) out.push("contenteditable");
+            const name = (el.localName || "").toLowerCase();
+            if (name.indexOf("-") > 0) out.push("custom-element");
+            if (style && style.cursor === "pointer") out.push("pointer-cursor");
+            return out;
+        };
+
+        const roleOf = (el, style) => {
             if (!el || !el.tagName) return null;
-            const tag = el.tagName.toLowerCase();
+            const tag = (el.localName || el.tagName).toLowerCase();
             if (el.getAttribute) {
                 const role = el.getAttribute("role");
-                if (role) return collapse(role);
+                if (role) return { role: collapse(role), source: "aria", signals: [] };
             }
-            if (tag === "a") return el.hasAttribute("href") ? "link" : null;
-            if (tag === "button") return "button";
-            if (tag === "input") return "input:" + (el.getAttribute("type") || "text");
-            if (tag === "select") return "select";
-            if (tag === "textarea") return "textarea";
-            if (tag === "form") return "form";
-            if (tag === "nav") return "navigation";
-            if (tag === "main") return "main";
-            if (tag === "header") return "banner";
-            if (tag === "footer") return "contentinfo";
-            if (tag === "img") return "img";
-            if (/^h[1-6]$/.test(tag)) return tag;
+            const native = NATIVE_ROLES[tag];
+            if (native) {
+                if (tag !== "a" && tag !== "area") return { role: native, source: "native", signals: [] };
+                if (el.hasAttribute("href")) return { role: native, source: "native", signals: [] };
+            }
+            if (tag === "input") {
+                return { role: "input:" + (el.getAttribute("type") || "text"), source: "native", signals: [] };
+            }
+            if (/^h[1-6]$/.test(tag)) return { role: tag, source: "native", signals: [] };
+            if (tag === "iframe" || tag === "frame" || tag === "object" || tag === "embed") {
+                return { role: "frame", source: "native", signals: [] };
+            }
+            const signals = signalsOf(el, style);
+            if (signals.indexOf("contenteditable") >= 0) {
+                return { role: "textbox", source: "custom", signals: signals };
+            }
+            // Anything that carries one of these is a control whatever its tag says; a
+            // pointer cursor on its own is not, because pages put one on things that are
+            // only hover-styled.
+            for (let i = 0; i < signals.length; i++) {
+                if (signals[i] === "pointer-cursor") continue;
+                return { role: "clickable", source: "custom", signals: signals };
+            }
             return null;
         };
 
-        // The *effective* disabled state: a control inside a disabled fieldset is
-        // disabled as a person experiences it, and :disabled is what says so. The
-        // own property does not see the ancestor.
+        // ---- state -----------------------------------------------------------
+        // The control's own STATE, never its contents. A select's chosen option is
+        // reported as {index, label} for exactly that reason: the label is rendered
+        // text, the value is form data, and the one door to a value is
+        // librewolf_field_value. The ARIA tokens are the state a person can see about a
+        // custom widget — expanded, pressed, checked, current — and they are tokens, not
+        // text.
         const isDisabled = (el) => {
             if (typeof el.matches === "function") {
                 try {
@@ -1717,15 +1819,10 @@ function structureCode(maxNodes) {
             return el.disabled === true;
         };
 
-        // The control's own STATE, never its contents: what a person can see about the
-        // control — disabled, read-only, required, whether it is checked, which option
-        // is selected. No value appears here, ever. A select's chosen option is
-        // reported as {index, label} for exactly that reason: the label is rendered
-        // text, the value is form data, and the one door to a value is
-        // librewolf_field_value.
-        const stateOf = (el, tag, role) => {
+        const stateOf = (el, tag, found) => {
             const out = {};
-            if (role && (tag === "input" || tag === "textarea" || tag === "select" || tag === "button")) {
+            const interactive = tag === "input" || tag === "textarea" || tag === "select" || tag === "button";
+            if (interactive || (found && found.source === "custom")) {
                 if (isDisabled(el)) out.disabled = true;
                 if (el.readOnly === true) out.readOnly = true;
                 if (el.required === true) out.required = true;
@@ -1744,7 +1841,153 @@ function structureCode(maxNodes) {
                 }
                 out.selected = selected;
             }
+            if (tag === "details") out.open = el.open === true;
+            if (el.getAttribute) {
+                const aria = {};
+                for (let i = 0; i < ARIA_STATE_ATTRS.length; i++) {
+                    const v = el.getAttribute(ARIA_STATE_ATTRS[i]);
+                    if (v !== null && v !== "") aria[ARIA_STATE_ATTRS[i].slice(5)] = collapse(v);
+                }
+                if (Object.keys(aria).length) {
+                    out.aria = aria;
+                    if (aria.disabled === "true") out.disabled = true;
+                }
+            }
             return out;
+        };
+
+        // ---- destinations ----------------------------------------------------
+        const trimUrl = (raw) => {
+            const text = String(raw === undefined || raw === null ? "" : raw).trim();
+            if (!text) return null;
+            const lower = text.toLowerCase();
+            if (lower.indexOf("javascript:") === 0) return { scheme: "javascript", href: null, same_origin: false, query: false, credentials: false };
+            if (lower.indexOf("data:") === 0) return { scheme: "data", href: null, same_origin: false, query: false, credentials: false };
+            if (lower.indexOf("mailto:") === 0) return { scheme: "mailto", href: null, same_origin: false, query: false, credentials: false };
+            let u = null;
+            try { u = new URL(text, location.href); } catch (e) { return null; }
+            const query = u.search !== "";
+            const credentials = u.username !== "" || u.password !== "";
+            const hash = u.hash;
+            try { u.username = ""; u.password = ""; u.search = ""; } catch (e) { /* a URL that will not take them is dropped below */ }
+            return {
+                scheme: u.protocol.replace(":", ""),
+                href: u.href,
+                same_origin: u.origin === location.origin,
+                query: query,
+                credentials: credentials,
+                fragment: hash !== "",
+            };
+        };
+
+        const destinationOf = (el, tag) => {
+            if (!el.getAttribute) return null;
+            if (tag === "a" || tag === "area") {
+                const dest = trimUrl(el.getAttribute("href"));
+                if (!dest) return null;
+                const target = el.getAttribute("target");
+                if (target) dest.target = collapse(target);
+                return dest;
+            }
+            if (tag === "form") {
+                const dest = trimUrl(el.getAttribute("action")) || trimUrl(location.href);
+                if (!dest) return null;
+                dest.method = collapse((el.getAttribute("method") || "get").toLowerCase());
+                const target = el.getAttribute("target");
+                if (target) dest.target = collapse(target);
+                return dest;
+            }
+            return null;
+        };
+
+        // ---- frames ----------------------------------------------------------
+        const frameOf = (el, tag) => {
+            if (tag !== "iframe" && tag !== "frame" && tag !== "object" && tag !== "embed") return null;
+            const raw = el.getAttribute && (tag === "object" ? el.getAttribute("data") : el.getAttribute("src"));
+            const src = trimUrl(raw);
+            let same = null;
+            try { same = !!el.contentDocument; } catch (e) { same = false; }
+            const frame = { src: src ? src.href : null, same_origin: same };
+            const name = collapse((el.getAttribute && (el.getAttribute("name") || el.getAttribute("title"))) || "");
+            if (name) frame.name = name;
+            return frame;
+        };
+
+        // ---- geometry and occlusion ------------------------------------------
+        const vw = (document.documentElement && document.documentElement.clientWidth) || window.innerWidth || 0;
+        const vh = (document.documentElement && document.documentElement.clientHeight) || window.innerHeight || 0;
+
+        const rectOf = (el) => {
+            if (typeof el.getBoundingClientRect !== "function") return null;
+            let r = null;
+            try { r = el.getBoundingClientRect(); } catch (e) { return null; }
+            if (!r) return null;
+            return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) };
+        };
+
+        // A point on screen inside the rect, or null. Viewport coordinates, the same
+        // space getBoundingClientRect uses; a caller pairing this with a capture has to
+        // scale by the device pixel ratio the answer carries.
+        const probePoint = (rect) => {
+            if (!rect || rect.w <= 0 || rect.h <= 0) return null;
+            const x = Math.min(Math.max(rect.x + rect.w / 2, 0.5), vw - 0.5);
+            const y = Math.min(Math.max(rect.y + rect.h / 2, 0.5), vh - 0.5);
+            if (x < rect.x || x > rect.x + rect.w || y < rect.y || y > rect.y + rect.h) return null;
+            return { x: x, y: y };
+        };
+
+        const describe = (node) => {
+            if (!node || !node.tagName) return null;
+            const out = { tag: (node.localName || node.tagName).toLowerCase() };
+            const ref = refs.get(node);
+            if (ref) out.ref = ref;
+            if (node.getAttribute) {
+                const name = collapse(node.getAttribute("aria-label") || node.getAttribute("title") || "");
+                if (name) out.name = name;
+            }
+            return out;
+        };
+
+        // What a pointer at the element's own centre would land on. "self" and
+        // "descendant" mean the element is reachable there; "ancestor" means the element
+        // is not hit-testable itself (pointer-events: none) and its ancestor would take
+        // the click; "other" means something else is drawn over it, and names it.
+        const hitOf = (el, rect) => {
+            const point = probePoint(rect);
+            if (!point) return { in_viewport: false, hit: null, by: null };
+            let hit = null;
+            try { hit = document.elementFromPoint(point.x, point.y); } catch (e) { hit = null; }
+            if (!hit) return { in_viewport: true, hit: "none", by: null };
+            if (hit === el) return { in_viewport: true, hit: "self", by: null };
+            if (el.contains(hit)) return { in_viewport: true, hit: "descendant", by: null };
+            if (hit.contains && hit.contains(el)) return { in_viewport: true, hit: "ancestor", by: describe(hit) };
+            return { in_viewport: true, hit: "other", by: describe(hit) };
+        };
+
+        // A ref is reported actionable only where an activation can actually be
+        // delivered: a control role, disabled neither natively nor by ARIA, its centre
+        // inside the viewport, and elementFromPoint answering this element or a
+        // descendant. A landmark, a heading, a disabled control, one scrolled out of
+        // the viewport, one covered by a banner, and a frame boundary (whose document
+        // this bridge cannot reach) are all refs, but not actionable ones. The field is
+        // omitted rather than set false, so a caller cannot mistake "not checked" for
+        // "checked and actionable".
+        const ACTIONABLE_ROLES = {
+            button: true, link: true, summary: true, select: true, textarea: true,
+            checkbox: true, radio: true, switch: true, tab: true, option: true,
+            menuitem: true, menuitemcheckbox: true, menuitemradio: true,
+            combobox: true, searchbox: true, textbox: true, slider: true, spinbutton: true,
+            clickable: true,
+        };
+        const actionableOf = (found, node, where) => {
+            if (!found || found.role === "frame") return false;
+            if (found.role.indexOf("input:") === 0) {
+                if (node.disabled === true) return false;
+            } else if (!ACTIONABLE_ROLES[found.role] || node.disabled === true) {
+                return false;
+            }
+            if (where.in_viewport !== true) return false;
+            return where.hit === "self" || where.hit === "descendant";
         };
 
         const walk = (el, depth) => {
@@ -1760,15 +2003,35 @@ function structureCode(maxNodes) {
                 return;
             }
             if (!rendered(el, style)) return;
-            const role = roleOf(el);
-            if (role) {
+            const found = roleOf(el, style);
+            if (found) {
                 table.els.push(el);
-                nodes.push(Object.assign({
-                    ref: "e" + table.els.length + "-" + table.snapshot,
-                    role: role,
-                    name: label(el),
+                const ref = "e" + table.els.length + "-" + table.snapshot;
+                refs.set(el, ref);
+                const node = Object.assign({
+                    ref: ref,
+                    role: found.role,
+                    role_source: found.source,
+                    tag: tag,
+                    name: nameOf(el),
                     depth: depth,
-                }, stateOf(el, tag, role)));
+                }, stateOf(el, tag, found));
+                if (found.signals && found.signals.length) node.signals = found.signals;
+                const dest = destinationOf(el, tag);
+                if (dest) node.destination = dest;
+                const frame = frameOf(el, tag);
+                if (frame) node.frame = frame;
+                const rect = rectOf(el);
+                if (rect) node.rect = rect;
+                const where = hitOf(el, rect);
+                node.in_viewport = where.in_viewport;
+                if (where.hit !== null) {
+                    node.hit = where.hit;
+                    node.occluded = where.hit === "other";
+                    if (where.by) node.by = where.by;
+                }
+                if (actionableOf(found, node, where)) node.actionable = true;
+                nodes.push(node);
             }
             const kids = el.children || [];
             for (let i = 0; i < kids.length; i++) {
@@ -1783,6 +2046,15 @@ function structureCode(maxNodes) {
                 title: document.title || "",
                 nodes: nodes,
                 truncated: nodes.length >= LIMIT || visited >= VISIT_LIMIT,
+                // The space the rects are in: layout pixels of this viewport, unscaled, and
+                // what a capture of the tab would have to be multiplied by.
+                viewport: {
+                    width: vw,
+                    height: vh,
+                    dpr: typeof window.devicePixelRatio === "number" ? window.devicePixelRatio : 1,
+                    scroll_x: Math.round(typeof window.scrollX === "number" ? window.scrollX : 0),
+                    scroll_y: Math.round(typeof window.scrollY === "number" ? window.scrollY : 0),
+                },
             });
         } catch (e) {
             return Object.assign({}, identity, { error: String(e) });
@@ -1796,6 +2068,113 @@ function structureCode(maxNodes) {
 // control is refused with a reason and carries **no value, no length and no digest** — a
 // length is a leak and a digest is an oracle. The value is reduced in the page and never
 // mixed into a name, a label or a receipt.
+// `librewolf_prepare_pointer` is the explicit handoff for what a synthesized
+// activation cannot do. It changes nothing and dispatches nothing: it resolves a
+// ref against the current snapshot, re-reads the element's geometry *now*, and
+// reports the point a real pointer would have to be driven to, the viewport that
+// point is measured in, and what `elementFromPoint` says is there. The spaces are
+// named and never conflated: CSS layout pixels of the content viewport are not
+// desktop/window pixels, and a WebExtension cannot see where the content viewport
+// sits inside the window (toolbar, tab strip and decorations are not exposed), so
+// the answer says so instead of offering a screen coordinate it does not have.
+function preparePointerCode(entry, ref) {
+    const label = "e" + (ref.index + 1) + "-" + ref.snapshot;
+    return actionCode(
+        entry,
+        `${refLookup(ref.index, label, ref.snapshot)}        const tag = (el.localName || "").toLowerCase();
+        const vw = (document.documentElement && document.documentElement.clientWidth) || window.innerWidth || 0;
+        const vh = (document.documentElement && document.documentElement.clientHeight) || window.innerHeight || 0;
+        const dpr = typeof window.devicePixelRatio === "number" ? window.devicePixelRatio : 1;
+        const viewport = {
+            width: vw,
+            height: vh,
+            dpr: dpr,
+            scroll_x: Math.round(typeof window.scrollX === "number" ? window.scrollX : 0),
+            scroll_y: Math.round(typeof window.scrollY === "number" ? window.scrollY : 0),
+        };
+        const collapse = (s) => String(s === undefined || s === null ? "" : s)
+            .replace(/\\s+/g, " ").trim().slice(0, 120);
+        const describe = (node) => {
+            if (!node || !node.tagName) return null;
+            const out = { tag: (node.localName || node.tagName).toLowerCase() };
+            if (node.getAttribute) {
+                const name = collapse(node.getAttribute("aria-label") || node.getAttribute("title") || "");
+                if (name) out.name = name;
+            }
+            return out;
+        };
+        // The effective disabled state, exactly as the acting code reads it: :disabled
+        // sees a disabled fieldset, the own property does not.
+        const disabled = (() => {
+            if (typeof el.matches === "function") {
+                try { return el.matches(":disabled") === true; } catch (e) { /* own property */ }
+            }
+            return el.disabled === true;
+        })();
+        let r = null;
+        try { r = el.getBoundingClientRect(); } catch (e) { r = null; }
+        if (!r) {
+            return Object.assign({}, identity, {
+                ref: ${JSON.stringify(label)}, tag: tag, ready: false, reason: "no_geometry", viewport: viewport,
+                coordinate_space: "viewport_css_px", untrusted: true,
+            });
+        }
+        const rect = { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) };
+        let point = null;
+        if (rect.w > 0 && rect.h > 0) {
+            const x = Math.min(Math.max(rect.x + rect.w / 2, 0.5), vw - 0.5);
+            const y = Math.min(Math.max(rect.y + rect.h / 2, 0.5), vh - 0.5);
+            if (x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h) {
+                point = { x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10 };
+            }
+        }
+        if (!point) {
+            return Object.assign({}, identity, {
+                ref: ${JSON.stringify(label)}, tag: tag, rect: rect, ready: false, reason: "off_screen",
+                in_viewport: false, viewport: viewport, coordinate_space: "viewport_css_px", untrusted: true,
+            });
+        }
+        let hit = null;
+        try { hit = document.elementFromPoint(point.x, point.y); } catch (e) { hit = null; }
+        let verdict = "none";
+        let by = null;
+        if (hit === el) verdict = "self";
+        else if (el.contains && el.contains(hit)) verdict = "descendant";
+        else if (hit && hit.contains && hit.contains(el)) { verdict = "ancestor"; by = describe(hit); }
+        else if (hit) { verdict = "other"; by = describe(hit); }
+        let reason = null;
+        if (disabled) reason = "disabled";
+        else if (verdict === "other") reason = "occluded";
+        else if (verdict === "ancestor") reason = "covered_by_ancestor";
+        else if (verdict === "none" || hit === null) reason = "no_hit_target";
+        const ready = reason === null;
+        const out = Object.assign({}, identity, {
+            ref: ${JSON.stringify(label)},
+            tag: tag,
+            rect: rect,
+            point: point,
+            in_viewport: true,
+            hit: verdict,
+            occluded: verdict === "other",
+            ready: ready,
+            reason: reason,
+            viewport: viewport,
+            // What the caller may do with point, and what it may not assume.
+            coordinate_space: "viewport_css_px",
+            device_px: { x: Math.round(point.x * dpr * 10) / 10, y: Math.round(point.y * dpr * 10) / 10 },
+            handoff: {
+                for: "desktop_pointer",
+                point_space: "content viewport layout pixels (CSS px, unscaled)",
+                content_origin_unknown: true,
+                note: "a WebExtension cannot see where the content viewport sits on the desktop (toolbar, tab strip and window decorations are not exposed), so these are NOT screen/window pixels; add the content viewport origin in the desktop session before driving a real pointer, and scale by viewport.dpr only when converting to the captured image's pixels",
+            },
+            untrusted: true,
+        });
+        if (by) out.by = by;
+        return out;`,
+    );
+}
+
 const VALUE_MAX_CHARS = 8000; // Unicode scalar values, not UTF-16 code units
 const VALUE_MAX_SELECTED = 64; // a multiselect's selected options, bounded
 

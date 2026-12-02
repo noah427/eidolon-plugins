@@ -35,7 +35,7 @@ pub fn manifest() {
         },
         claims: #{
             tools: [
-                "status", "tabs", "read", "structure", "field_value", "click", "type",
+                "status", "tabs", "read", "structure", "prepare_pointer", "field_value", "click", "type",
                 "select", "set_checked", "submit", "screenshot", "download", "events", "watch",
                 "scroll", "navigate", "back", "detach",
             ],

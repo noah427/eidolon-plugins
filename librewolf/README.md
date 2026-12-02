@@ -10,7 +10,8 @@ of our own, no JS injection, and no browsing on the assistant's behalf.
 | `librewolf_tabs` | every tab of the browser, by title and id, marked enabled or not |
 | `librewolf_status` | the enabled tabs, the document each is showing, and why the last one ended |
 | `librewolf_read` | one enabled tab's visible text |
-| `librewolf_structure` | a DOM-derived outline of one enabled tab, with refs |
+| `librewolf_structure` | a DOM-derived outline of one enabled tab: refs, roles, state, destinations, rects and occlusion |
+| `librewolf_prepare_pointer` | a ref's fresh, hit-tested point for a real desktop pointer — read-only, activates nothing |
 | `librewolf_click` | click one element of an enabled tab, by ref, and report what changed across the dispatch |
 | `librewolf_type` | set the text of one input or textarea of an enabled tab, by ref |
 | `librewolf_field_value` | the value of one form control — the only verb that returns a value |
@@ -95,8 +96,9 @@ wider than the boundary the bridge enforces: the bridge's origin is scheme, host
 
 *(This repository is a fork of `dxcently/eidolon-plugins`; the install line above names the fork, because the fork is where this plugin ships from.)*
    eidolon plugins trust librewolf
-   for v in status tabs read structure field_value click type select set_checked \
-            submit screenshot download events watch scroll navigate back detach; do
+   for v in status tabs read structure prepare_pointer field_value click type \
+            select set_checked submit screenshot download events watch scroll navigate \
+            back detach; do
      eidolon plugins grant librewolf_$v file:~/.config/eidolon/librewolf.token
    done
    ```
@@ -240,13 +242,31 @@ refuses rather than saving the whole viewport under a region's name. The capture
 limits are unchanged — it is still of the window's visible tab, checked before and
 after, and still not atomically bound to it.
 
+### A click that left no trace, and a real pointer
+
+`librewolf_click` performs **one** synthesized activation and reports what changed
+across it: `changed`, `unchanged` (none of the named facts differed — not "nothing
+happened") or `unavailable` (nothing could be delivered, with a reason). It never
+follows a click with a second activation of its own, and an `unchanged` answer is not
+treated as a failure.
+
+When a page needs a real pointer, the handoff is a separate read-only call:
+`librewolf_prepare_pointer {tab_id, ref}` resolves the same ref against the current
+outline, re-reads the element's geometry *now*, and answers with `ready`, `reason`,
+`rect`, `point`, `viewport`, `hit`/`occluded`/`by` and `device_px`. `ready` is true only
+when a pointer at `point` would land on the element (or a descendant) and the control
+is not disabled. It dispatches nothing and does not pretend CSS pixels are screen
+pixels: `coordinate_space` is `"viewport_css_px"` and `handoff.content_origin_unknown`
+is true, because an extension cannot see where its content viewport sits inside the
+window. The desktop session adds the content origin before driving a real pointer.
+
 ## Verify
 
 ```bash
 curl -s http://127.0.0.1:8091/health
 # {"enabled_tabs":0,"browser_connected":true,"status":"ok"}
 eidolon tools | grep -c '"name": "librewolf_'
-# 18
+# 19
 ```
 
 `browser_connected: false` means no browser has the extension loaded and talking
@@ -261,8 +281,19 @@ run — not a mock of the observation:
 bash tests/librewolf/js/run.sh      # 53 checks, no browser, no network
 ```
 
-The code-generating functions added for popups, download-by-ref, screenshot-by-ref and
-regions have a small harness of their own, in this checkout where the one above is not:
+The outline, geometry and pointer-handoff layer has its own fake-DOM harness. It
+runs the same injected strings and pins custom controls, names that never read a
+value, destinations with the query and credentials dropped, rects and occlusion,
+`actionable` on only reachable refs, **exactly one** click activation with no
+automatic second attempt, and `prepare_pointer`'s fresh point and explicit CSS-vs-
+screen caveat:
+
+```bash
+node --test librewolf/extension/test/page.test.js   # 16 checks, no browser, no network
+```
+
+The code-generating functions added for popups, download-by-ref and regions have a
+small harness of their own, in this checkout where the one above is not:
 
 ```bash
 node librewolf/extension/selftest.js   # 28 checks, no browser, no network
@@ -331,8 +362,8 @@ another. Say which is which:
   librewolf` records a standing yes for `librewolf_read` on these exact bytes.
   After that, a read runs with no person in the loop — which is the intended
   shape, because the person in the loop is the click, not a prompt. `tabs`,
-  `status`, `read` and `structure` are declared `read_only` because they change
-  nothing in the browser; `click`, `type`, `scroll`, `navigate`, `back` and
+  `status`, `read`, `structure` and `prepare_pointer` are declared `read_only`
+  because they change nothing in the browser; `click`, `type`, `scroll`, `navigate`, `back` and
   `detach` are `mutating` because they change the page's state or the bridge's.
   A tool that is *sensitive* is not the same as a tool that *mutates*, and
   labelling a read `mutating` would only buy a prompt, not a check. If an operator
@@ -383,265 +414,22 @@ toolbar button.
   contents to itself, and `input[type=hidden]` is skipped by type rather than by
   trusting the stylesheet. The cost of the last rule is over-skipping: content a page
   animates in from `opacity:0` is absent until it is visible.
-- **`read` returns rendered text only.** `innerText`, with no `textContent`
-  fallback: a page whose visible text is empty reads as empty rather than handing
-  back the hidden and `<script>` text a person cannot see. A form control's value is
-  not in `innerText` either, a password field's included.
-- **The token file is checked, not assumed.** A token is used only if it is a
-  regular file, owned by this user, mode 0600, opened without following a symlink;
-  otherwise the host refuses and says what to do. A missing one is created with
-  `create_new` — never truncating, never clobbering a concurrent start, which is
-  re-read instead — and an *empty* file is a refusal, not something to overwrite.
-- **The launch arguments are read as positions.** Firefox starts a native host with
-  the manifest path and then the add-on id; both are checked as such, so a wrong id
-  that happens to lack an `@` is refused rather than waved through.
-- **DOM-derived, not an accessibility tree.** WebExtensions have no
-  accessibility API, so `librewolf_structure` walks the DOM for headings, links,
-  buttons, form controls and landmark elements and reports roles read from tags
-  and `role` attributes. It is not the tree `browser_snapshot` prints.
-- **No `confine` and no network guarantee.** `browser_open`'s `confine` works
-  because the browser is ours and every request leaves through a proxy that
-  refuses other origins. There is no such boundary here: the page was loaded by
-  the operator's browser, with their cookies, and it goes where it goes. The
-  boundary this plugin has is *which document* it will read, not where the
-  document may travel.
-- **The document dies with the next document; the enablement does not.** A reload,
-  a same-origin link, a form post and a same-origin redirect each load a new
-  document: the identity moves at once — the moment the browser says the tab is
-  loading, before anything knows what is coming, so nothing is read or acted on
-  from a document that is on its way out — and every request and every ref issued
-  for the old one is refused. The tab stays enabled while the new document is on
-  the same origin, and the new document is identified by a probe when it settles.
-  A navigation that *leaves* the origin is latched, and the **boundary is the
-  operator's**: a **foreign-origin document loading or committing in an enabled tab
-  revokes control**. The latch leans on the commit — `webNavigation.onCommitted` for
-  the tab's own frame is dispatched when a document becomes the tab's, before that
-  document's own script can navigate away, so it cannot be outrun — with
-  `tabs.onUpdated`'s URL as the cheap first line. That matters because measured in
-  `tests/librewolf/throwaway.sh`, a 0-second meta-refresh chain out to a second
-  local origin and straight back was latched in one run and left enabled in another
-  — a race between the page and the `onUpdated` URL — and runs after the commit
-  latch ended it every time. The URL comes from the event and, when the platform
-  withholds it, from `tabs.get` (`tabs` is the permission that makes a tab's URL
-  visible for every tab).
-  **Server-side redirects are the separate case, and are not treated as a blocker:**
-  a 302 chain that goes out and comes back *without a foreign document ever
-  loading or committing* is not covered by this latch. The documented Firefox
-  `webNavigation` event list carries no `onBeforeRedirect` (MDN, *webNavigation*:
-  onBeforeNavigate, onCommitted, onDOMContentLoaded, onCompleted,
-  onCreatedNavigationTarget, onErrorOccurred, onHistoryStateUpdated,
-  onReferenceFragmentUpdated, onTabReplaced), so no extension is *documented* a hop
-  event to listen for; whether some other seam could see one is not something this
-  repo has established. Closing it would take blocking `webRequest` over all hosts,
-  A commit whose URL the browser does not supply — or supplies as something other
-  than an http(s) address — **fails closed**: the URL describes a moment that has
-  passed, and a `tabs.get` taken afterwards cannot reconstruct it, so rather than
-  reading a tab that has already returned as "same origin" the enablement ends, with
-  a reason saying the origin could not be verified. The cost of that direction is
-  stated and not hidden: on a platform that dispatched commits with no URL, a
-  same-origin navigation would end control as well. Measured here, LibreWolf 156
-  supplies the URL for every commit, so same-origin continuity is unaffected.
-- **An injected run cannot be recalled, and a refusal is not an undo.** Once a read
-  or an action has been handed to the content process, that process runs it; what
-  the extension refuses afterwards is the *answer*. For a read or an outline that
-  costs nothing — nothing comes back. For `librewolf_click`, `type`, `scroll`,
-  `navigate` and `back` it means the page may already have changed: if a tab's
-  enablement ends while such a request is in flight, the answer says exactly that
-  ("the page may already have been changed by it — an injected run cannot be
-  recalled once it is dispatched — so this is an answer refused, not an action
-  undone") rather than claiming nothing ran. Holding a run open on purpose while
-  the tab is disabled is how this was pinned — the click lands *and* the answer is
-  refused, and both are asserted — but that harness is not part of this checkout,
-  so the host half is what `service/tests/fake_extension.rs` still covers here.
-  Emptying that window would take a
-  serialization point between revocation and dispatch — a queue that delays the
-  revocation until an in-flight action has answered, or one that refuses to dispatch
-  while a revocation is being processed — which is a design decision for an
-  operator, not something this file does on its own.
-  - **The token is the transport's authentication, and nothing more.** The
-  endpoint is loopback-only and wants `Bearer <token>` from
-  `~/.config/eidolon/librewolf.token` (mode 0600), exactly as `eidolon-browser`
-  does. Any process running as the same user that can read that file can call
-  `/call`; `allowed_extensions` in the host manifest is the *browser's*
-  enforcement of which add-on may spawn this host, not an authentication of
-  whoever is on the other end of stdin. The host checks both the add-on id the
-  browser passes and the one the extension's `hello` carries, because a
-  page-facing component is not something to take on trust — but neither check
-  makes the loopback endpoint safe against a same-user process, and nothing here
-  pretends otherwise.
-
-What the assistant can therefore see: exactly what is rendered in the tabs a
-person clicked on, including anything those tabs display from an authenticated
-session — and only while those documents are loaded. It cannot see cookies,
-history, or the contents of a tab nobody enabled. It *can* list every tab's title
-and id (`librewolf_tabs`), which is metadata the operator asked for and which
-grants nothing: a listed tab still refuses every verb until a person clicks its
-toolbar button.
-
-## Limits, in the answer of every call
-
-- **The outline carries names, never contents.** A name comes from `aria-label`,
-  `alt`, `title`, `placeholder`, an associated `<label>`, the `name` attribute, or
-  the element's rendered text — and for a `textarea` or a `select` not even the
-  rendered text, because there it *is* the value. The outline reads no `.value`; a
-  control's value has its own door, `librewolf_field_value`. An element that is not
-  rendered is not in the outline and the walk stops at it, so a
-  `display:none`, `hidden`, `visibility:hidden` or `opacity:0` subtree keeps its
-  contents to itself, and `input[type=hidden]` is skipped by type rather than by
-  trusting the stylesheet. The cost of the last rule is over-skipping: content a page
-  animates in from `opacity:0` is absent until it is visible.
-- **`read` returns rendered text only.** `innerText`, with no `textContent`
-  fallback: a page whose visible text is empty reads as empty rather than handing
-  back the hidden and `<script>` text a person cannot see. A form control's value is
-  not in `innerText` either, a password field's included.
-- **The token file is checked, not assumed.** A token is used only if it is a
-  regular file, owned by this user, mode 0600, opened without following a symlink;
-  otherwise the host refuses and says what to do. A missing one is created with
-  `create_new` — never truncating, never clobbering a concurrent start, which is
-  re-read instead — and an *empty* file is a refusal, not something to overwrite.
-- **The launch arguments are read as positions.** Firefox starts a native host with
-  the manifest path and then the add-on id; both are checked as such, so a wrong id
-  that happens to lack an `@` is refused rather than waved through.
-- **DOM-derived, not an accessibility tree.** WebExtensions have no
-  accessibility API, so `librewolf_structure` walks the DOM for headings, links,
-  buttons, form controls and landmark elements and reports roles read from tags
-  and `role` attributes. It is not the tree `browser_snapshot` prints.
-- **No `confine` and no network guarantee.** `browser_open`'s `confine` works
-  because the browser is ours and every request leaves through a proxy that
-  refuses other origins. There is no such boundary here: the page was loaded by
-  the operator's browser, with their cookies, and it goes where it goes. The
-  boundary this plugin has is *which document* it will read, not where the
-  document may travel.
-- **The document dies with the next document; the enablement does not.** A reload,
-  a same-origin link, a form post and a same-origin redirect each load a new
-  document: the identity moves at once — the moment the browser says the tab is
-  loading, before anything knows what is coming, so nothing is read or acted on
-  from a document that is on its way out — and every request and every ref issued
-  for the old one is refused. The tab stays enabled while the new document is on
-  the same origin, and the new document is identified by a probe when it settles.
-  A navigation that *leaves* the origin is latched, and the latch leans on the
-  **commit**: `webNavigation.onCommitted` for the tab's own frame is dispatched when
-  a document becomes the tab's, before that document's own script can navigate
-  away, so it cannot be outrun. That matters because `tabs.onUpdated` carries the
-  same URL but can deliver it *after* a fast page has already left again: measured
-  in `tests/librewolf/throwaway.sh`, a 0-second meta-refresh chain out to a second
-  local origin and straight back was latched in one run and left enabled in another
-  — a race — and two runs after the commit latch both ended it. What "latched"
-  covers is a document that **commits** outside the origin, and it is caught with
-  the URL from the event or, when the platform withholds it, from `tabs.get`
-  (`tabs` is the permission that makes a tab's URL visible). What it does **not**
-  cover is a *server-side* redirect chain that goes out and comes back without ever
-  committing a foreign document: Firefox has no `onBeforeRedirect`, so no hop of
-  such a chain is reported to an extension, and the returning document is taken for
-  a new document on the enabled origin. That is a residual of the platform, not a
-  choice made here, and closing it would take blocking `webRequest` over all hosts
-  — a much wider thing than this plugin asks for.
-  - **The token is the transport's authentication, and nothing more.** The
-  endpoint is loopback-only and wants `Bearer <token>` from
-  `~/.config/eidolon/librewolf.token` (mode 0600), exactly as `eidolon-browser`
-  does. Any process running as the same user that can read that file can call
-  `/call`; `allowed_extensions` in the host manifest is the *browser's*
-  enforcement of which add-on may spawn this host, not an authentication of
-  whoever is on the other end of stdin. The host checks both the add-on id the
-  browser passes and the one the extension's `hello` carries, because a
-  page-facing component is not something to take on trust — but neither check
-  makes the loopback endpoint safe against a same-user process, and nothing here
-  pretends otherwise.
-
-What the assistant can therefore see: exactly what is rendered in the tabs a
-person clicked on, including anything those tabs display from an authenticated
-session — and only while those documents are loaded. It cannot see cookies,
-history, or the contents of a tab nobody enabled. It *can* list every tab's title
-and id (`librewolf_tabs`), which is metadata the operator asked for and which
-grants nothing: a listed tab still refuses every verb until a person clicks its
-toolbar button.
-
-## Limits, in the answer of every call
-
-- **The outline carries names, never contents.** A name comes from `aria-label`,
-  `alt`, `title`, `placeholder`, an associated `<label>`, the `name` attribute, or
-  the element's rendered text — and for a `textarea` or a `select` not even the
-  rendered text, because there it *is* the value. The outline reads no `.value`; a
-  control's value has its own door, `librewolf_field_value`. An element that is not
-  rendered is not in the outline and the walk stops at it, so a
-  `display:none`, `hidden`, `visibility:hidden` or `opacity:0` subtree keeps its
-  contents to itself, and `input[type=hidden]` is skipped by type rather than by
-  trusting the stylesheet. The cost of the last rule is over-skipping: content a page
-  animates in from `opacity:0` is absent until it is visible.
-- **`read` returns rendered text only.** `innerText`, with no `textContent`
-  fallback: a page whose visible text is empty reads as empty rather than handing
-  back the hidden and `<script>` text a person cannot see. A form control's value is
-  not in `innerText` either, a password field's included.
-- **The token file is checked, not assumed.** A token is used only if it is a
-  regular file, owned by this user, mode 0600, opened without following a symlink;
-  otherwise the host refuses and says what to do. A missing one is created with
-  `create_new` — never truncating, never clobbering a concurrent start, which is
-  re-read instead — and an *empty* file is a refusal, not something to overwrite.
-- **The launch arguments are read as positions.** Firefox starts a native host with
-  the manifest path and then the add-on id; both are checked as such, so a wrong id
-  that happens to lack an `@` is refused rather than waved through.
-- **DOM-derived, not an accessibility tree.** WebExtensions have no
-  accessibility API, so `librewolf_structure` walks the DOM for headings, links,
-  buttons, form controls and landmark elements and reports roles read from tags
-  and `role` attributes. It is not the tree `browser_snapshot` prints.
-- **No `confine` and no network guarantee.** `browser_open`'s `confine` works
-  because the browser is ours and every request leaves through a proxy that
-  refuses other origins. There is no such boundary here: the page was loaded by
-  the operator's browser, with their cookies, and it goes where it goes. The
-  boundary this plugin has is *which document* it will read, not where the
-  document may travel.
-- **The document dies with the next document; the enablement does not.** A reload,
-  a same-origin link, a form post and a same-origin redirect each load a new
-  document: the identity moves at once — the moment the browser says the tab is
-  loading, before anything knows what is coming, so nothing is read or acted on
-  from a document that is on its way out — and every request and every ref issued
-  for the old one is refused. The tab stays enabled while the new document is on
-  the same origin, and the new document is identified by a probe when it settles.
-  A navigation that *leaves* the origin is latched: an observed crossing ends the
-  enablement for good. **What "observed" means is narrower than the rule sounds.**
-  The latch fires on a URL the browser *reports*, and the disposable-browser run
-  measures exactly that (`tests/librewolf/throwaway.sh`, step 4b): a page that
-  meta-refreshes out to a second local origin and is sent straight back leaves the
-  enablement **intact** — the run prints `note redirect out and back: still
-  enabled` — while a page that *lands* on the other origin is revoked, with the
-  origin it left named, and a read against it refused. So a chain whose
-  intermediate hop the browser never reports is not latched, and the document that
-  comes back is taken for a new same-origin document. That is a measurement on one
-  browser and one fixture (LibreWolf 156, two local ports, a meta-refresh chain),
-  not a platform guarantee; `tests/librewolf/README.md` says what the harness is
-  and is not evidence of.
-  - **The token is the transport's authentication, and nothing more.** The
-  endpoint is loopback-only and wants `Bearer <token>` from
-  `~/.config/eidolon/librewolf.token` (mode 0600), exactly as `eidolon-browser`
-  does. Any process running as the same user that can read that file can call
-  `/call`; `allowed_extensions` in the host manifest is the *browser's*
-  enforcement of which add-on may spawn this host, not an authentication of
-  whoever is on the other end of stdin. The host checks both the add-on id the
-  browser passes and the one the extension's `hello` carries, because a
-  page-facing component is not something to take on trust — but neither check
-  makes the loopback endpoint safe against a same-user process, and nothing here
-  pretends otherwise.
-
-What the assistant can therefore see: exactly what is rendered in the tabs a
-person clicked on, including anything those tabs display from an authenticated
-session — and only while those documents are loaded. It cannot see cookies,
-history, or the contents of a tab nobody enabled. It *can* list every tab's title
-and id (`librewolf_tabs`), which is metadata the operator asked for and which
-grants nothing: a listed tab still refuses every verb until a person clicks its
-toolbar button.
-
-## Limits, in the answer of every call
-
-- **The outline carries names, never contents.** A name comes from `aria-label`,
-  `alt`, `title`, `placeholder`, an associated `<label>`, the `name` attribute, or
-  the element's rendered text — and for a `textarea` or a `select` not even the
-  rendered text, because there it *is* the value. The outline reads no `.value`; a
-  control's value has its own door, `librewolf_field_value`. An element that is not
-  rendered is not in the outline and the walk stops at it, so a
-  `display:none`, `hidden`, `visibility:hidden` or `opacity:0` subtree keeps its
-  contents to itself, and `input[type=hidden]` is skipped by type rather than by
-  trusting the stylesheet. The cost of the last rule is over-skipping: content a page
-  animates in from `opacity:0` is absent until it is visible.
+  A role comes from an explicit `role`, then a native tag, and otherwise from what a
+  control does — a handler attribute, focusability, `contenteditable`, a custom-element
+  name, or an ARIA state attribute — with `role_source` and `signals` saying which. A
+  pointer cursor alone is hover styling and does not count. `destination` says where a
+  link or a form would go: the query string is dropped and its presence (`query: true`)
+  recorded, embedded credentials (`user:pass@`) are dropped with their presence
+  (`credentials: true`) recorded, and a `javascript:`, `data:` or `mailto:` href carries
+  its scheme and no body. Every node carries `rect` in viewport layout pixels (unscaled;
+  the answer's `viewport` gives width, height, dpr and scroll), `in_viewport`, and `hit`
+  — `self`, `descendant`, `ancestor`, `other` (with `by` naming the cover) or `none` —
+  with `occluded` when something else is drawn over it. A frame (`iframe`, `frame`,
+  `object`, `embed`) is a boundary reported with `src`, `same_origin` and `name`, and is
+  never walked into. `actionable: true` appears only where an activation can actually
+  reach the element: a control role, not disabled, its centre in the viewport, and
+  `hit` `self` or `descendant`. A landmark, a heading, a disabled control, an
+  off-screen or covered element and a frame boundary are refs, but not actionable ones.
 - **`read` returns rendered text only.** `innerText`, with no `textContent`
   fallback: a page whose visible text is empty reads as empty rather than handing
   back the hidden and `<script>` text a person cannot see. A form control's value is
@@ -716,12 +504,15 @@ toolbar button.
   rather than guessed at. The snapshot id is what keeps an index from *aliasing*:
   without it an old `e1` would address whatever element a later snapshot put in
   that slot — the same document, a different element.
-- **Acting is synthesized, not a person's input.** `librewolf_click` calls
-  `HTMLElement.click()`, `librewolf_type` sets `value` and dispatches `input` and
+- **Acting is synthesized, not a person's input, and happens exactly once.**
+  `librewolf_click` calls `HTMLElement.click()` — one activation, never followed by a
+  pointer sequence of its own. `librewolf_type` sets `value` and dispatches `input` and
   `change`, `librewolf_scroll` moves a scroll position, `librewolf_back` calls
-  `history.back()`. No trusted input event is delivered, so a widget that insists
-  on one (some editors, some drag targets) will not take it — and the answer says
-  what was done rather than claiming more.
+  `history.back()`. No trusted input event is delivered, so a widget that insists on one
+  (some editors, some drag targets) will not take it — and the answer says what was done
+  rather than claiming more. When a click observes no change, **no observable effect
+  does not mean the action failed**: the bridge stops there and hands off; it does not
+  click a second time.
 - **An action's outcome is bounded by its dispatch, and says so.** `click` and
   `submit` read a small set of named facts immediately after the page's own
   handlers have run, in the same document and the same task, and report them under
@@ -754,12 +545,34 @@ toolbar button.
   text just set, read immediately after the events were dispatched) and `connected`
   — the immediate state, not a promise that the text survives a later re-render, a
   page's own normalising of its state, or a save, and never a field's value.
+
+  When `click` reports `unchanged` or `unavailable`, the handoff is explicit and
+  separate: `librewolf_prepare_pointer` takes the same ref, re-reads the element's
+  geometry now, and returns the point a real pointer would have to be driven to, the
+  viewport (`width`, `height`, `dpr`, `scroll_x`, `scroll_y`) and what
+  `elementFromPoint` says is there. It activates, focuses and scrolls nothing. It does
+  not pretend CSS pixels are window or screen pixels: a browser extension cannot see
+  where its content viewport sits on the desktop, so `coordinate_space:
+  "viewport_css_px"` and `handoff.content_origin_unknown: true` say that the desktop
+  session must add the content origin before driving a real pointer, and scale by
+  `viewport.dpr` only when converting to a captured image's pixels.
+- **An injected run cannot be recalled, and a refusal is not an undo.** Once a read
+  or an action has been handed to the content process, that process runs it; what the
+  extension refuses afterwards is the *answer*. For a read or an outline that costs
+  nothing — nothing comes back. For `click`, `type`, `scroll`, `navigate` and `back`
+  the page may already have changed: if a tab's enablement ends while such a request is
+  in flight, the answer says the page may already have been changed by it, and that it
+  is an answer refused rather than an action undone. `service/tests/fake_extension.rs`
+  covers the host half here; emptying that window would take a serialization point
+  between revocation and dispatch — a queue that delays a revocation until an in-flight
+  action has answered, or refuses to dispatch while one is processed — which is a design
+  decision for an operator, not something this bridge does on its own.
 - **`librewolf_navigate` is same-origin only.** A different origin is refused by
   the page-facing half *and* by the tool: a cross-origin navigation suspends the
   enablement and needs a person to click again, so no call can do it.
 - **No JS verb, and no arbitrary script.** The extension runs the code strings it
-  ships and nothing else: the four injected payloads are the read, the outline,
-  the identity probe and the acting run. There is no `script` argument anywhere in
+  ships and nothing else: the injected payloads are the read, the outline, the
+  pointer geometry, the identity probe and the acting runs. There is no `script` argument anywhere in
   the tools, and no verb that would take one. The reason is the execution context,
   not the approval: in this MV2 extension the only place `tabs.executeScript` can
   run is the content-script sandbox, which the browser hands a `browser` object
