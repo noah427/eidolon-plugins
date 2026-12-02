@@ -99,6 +99,12 @@ pub struct EnabledTab {
     /// `confirmed` is false: there is no usable document until a probe reads it.
     pub nonce: String,
     pub confirmed: bool,
+    /// The tab this one was opened from, as the browser reports it
+    /// (`tab.openerTabId`): a popup (`window.open`) or a tab a link opened with
+    /// `target=_blank`. It is a *provenance* fact and nothing more — the opener's
+    /// click does not enable this tab, and its site permission is not inherited.
+    /// `None` for a tab a person opened in the ordinary way.
+    pub opener_tab_id: Option<i64>,
     pub enabled_at_ms: u64,
 }
 
@@ -114,7 +120,13 @@ impl EnabledTab {
             "time_origin": self.time_origin,
             "nonce": self.nonce,
             "confirmed": self.confirmed,
+            "opened_from": self.opener_tab_id,
             "enabled_at_ms": self.enabled_at_ms,
+            "note": if self.opener_tab_id.is_some() {
+                "this tab was opened from another tab (a popup or a target=_blank link). That is provenance, not enablement: the opener's click and its site permission do not extend to this tab, and each tab is enabled by its own click on the extension's button"
+            } else {
+                ""
+            },
         })
     }
 
@@ -1043,8 +1055,11 @@ impl Bridge {
     /// be captured is still only ever read, and never a tab the window is not showing.
     pub async fn screenshot(&self, args: &Value) -> Result<Value, String> {
         let tab_id = args.get("tab_id").cloned().unwrap_or(Value::Null);
+        // A region is checked here, before it becomes a command: a malformed one is a
+        // caller's mistake, not something to send to a page-facing half and interpret.
+        let region = region_arg(args.get("region"))?;
         let out = self
-            .bounded_command("screenshot", json!({ "tab_id": tab_id }))
+            .bounded_command("screenshot", json!({ "tab_id": tab_id, "region": region }))
             .await?;
         let data = out
             .get("image")
@@ -1080,6 +1095,9 @@ impl Bridge {
             "url": out.get("url").cloned().unwrap_or(Value::Null),
             "path": path.to_string_lossy(),
             "bytes": png.len(),
+            // Echoed, not inferred: a caller that asked for a region is told which one the
+            // bytes are of, or that the whole viewport was captured instead.
+            "region": region,
             // Said in the answer, not only in a comment: the operator has to know that a
             // capture is not atomically bound to the enabled tab.
             "limitation": "the picture is of the window's visible tab, checked before and after the capture. It is NOT atomically bound to the enabled tab: a tab that switches away and back within the same window between those checks is indistinguishable from one that never moved. A tab that MOVED to another window is refused.",
@@ -1230,11 +1248,30 @@ impl Bridge {
     }
 
     pub async fn download(&self, args: &Value) -> Result<Value, String> {
+        // One target, named one way. A call with neither, or with both, is refused here
+        // rather than sent to the page-facing half to sort out.
+        let named_url = args
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|u| !u.is_empty())
+            .is_some();
+        let named_ref = args
+            .get("ref")
+            .and_then(Value::as_str)
+            .filter(|r| !r.is_empty())
+            .is_some();
+        if !named_url && !named_ref {
+            return Err("download needs a url, or a ref from librewolf_structure naming a link or an element with a source; nothing was downloaded".into());
+        }
+        if named_url && named_ref {
+            return Err("download names one target: a url or a ref, not both; nothing was downloaded".into());
+        }
         self.act(
             "download",
             args,
             json!({
                 "url": args.get("url").cloned().unwrap_or(Value::Null),
+                "ref": args.get("ref").cloned().unwrap_or(Value::Null),
                 "filename": args.get("filename").cloned().unwrap_or(Value::Null),
                 "save_as": args.get("save_as").cloned().unwrap_or(Value::Null),
                 "conflict_action": args.get("conflict_action").cloned().unwrap_or(Value::Null),
@@ -1390,8 +1427,52 @@ fn tab_from_json(v: &Value) -> EnabledTab {
         time_origin: v.get("time_origin").and_then(Value::as_f64).unwrap_or(f64::NAN),
         nonce: v.get("nonce").and_then(Value::as_str).unwrap_or("").to_string(),
         confirmed: v.get("confirmed").and_then(Value::as_bool).unwrap_or(false),
+        // A provenance hint from the browser. A negative or non-numeric value is
+        // dropped rather than refused: it cannot widen anything, and a tab is not
+        // less usable for having come from somewhere.
+        opener_tab_id: v
+            .get("opener_tab_id")
+            .and_then(Value::as_i64)
+            .filter(|id| *id >= 0),
         enabled_at_ms: v.get("enabled_at_ms").and_then(Value::as_u64).unwrap_or(0),
     }
+}
+
+/// A region of the enabled tab's viewport, in CSS pixels, as `{x, y, w, h}`.
+///
+/// The numbers are integers, `x`/`y` are non-negative, `w`/`h` are at least one. The
+/// page-facing half checks the region against the viewport it can actually see and refuses
+/// one that does not fit; this is the check that a malformed region never leaves this host.
+pub fn region_arg(given: Option<&Value>) -> Result<Value, String> {
+    let Some(given) = given else { return Ok(Value::Null) };
+    if given.is_null() {
+        return Ok(Value::Null);
+    }
+    let Some(obj) = given.as_object() else {
+        return Err("region must be an object {x, y, w, h} of CSS pixels, as librewolf_screenshot describes; nothing was captured".into());
+    };
+    let mut numbers = [0i64; 4];
+    for (slot, key) in numbers.iter_mut().zip(["x", "y", "w", "h"]) {
+        *slot = obj
+            .get(key)
+            .and_then(Value::as_i64)
+            .ok_or_else(|| {
+                format!("region.{key} must be a whole number of CSS pixels; nothing was captured")
+            })?;
+    }
+    let [x, y, w, h] = numbers;
+    if x < 0 || y < 0 {
+        return Err("region.x and region.y must be non-negative; nothing was captured".into());
+    }
+    if w < 1 || h < 1 {
+        return Err("region.w and region.h must be at least one pixel; nothing was captured".into());
+    }
+    // A capture is a viewport; a region wider than any plausible screen is a caller's
+    // arithmetic error, and refusing it here keeps a canvas allocation out of the page half.
+    if w > 20_000 || h > 20_000 {
+        return Err("region.w and region.h must be at most 20000 pixels; nothing was captured".into());
+    }
+    Ok(json!({ "x": x, "y": y, "w": w, "h": h }))
 }
 
 /// `Some(max)` from the caller, clamped into `[1, cap]`; the default when absent
@@ -1585,6 +1666,7 @@ mod tests {
             time_origin,
             nonce: format!("nonce-of-{tab_id}-{generation}"),
             confirmed: true,
+            opener_tab_id: None,
             enabled_at_ms: 1_700_000_000_000,
         }
     }

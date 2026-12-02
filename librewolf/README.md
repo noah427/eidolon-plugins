@@ -17,8 +17,8 @@ of our own, no JS injection, and no browsing on the assistant's behalf.
 | `librewolf_select` | choose the option(s) of one `<select>`, by ref |
 | `librewolf_set_checked` | put one checkbox or radio into the state you want |
 | `librewolf_submit` | submit one `<form>` by its own `requestSubmit` |
-| `librewolf_screenshot` | a picture of one enabled tab, while it is the visible tab |
-| `librewolf_download` | download one artifact the tab's own session can fetch |
+| `librewolf_screenshot` | a picture of one enabled tab's visible viewport, or one `region` of it |
+| `librewolf_download` | download one artifact the tab's own session can fetch, by url or by a `ref` |
 | `librewolf_events` | sample a declared browser event, or read its bounded delta |
 | `librewolf_watch` | install one DOM-presence observer on an enabled tab, and return its filter and cursor |
 | `librewolf_scroll` | scroll an enabled tab's document or one element of it |
@@ -161,6 +161,56 @@ Firefox keeps an optional permission you granted, across disable/enable cycles, 
 take it back in the same place. Nothing in this plugin ever asks for it at runtime; the
 extension only *checks* that it is held.
 
+### Popups, new tabs, and what one click does not enable
+
+A page can open another tab or a popup — `window.open`, `target=_blank`, a link in a
+page. That tab is a **separate tab**, and none of what the click on the opener did
+extends to it:
+
+- the **enablement** is per tab. There is no path here that enables a tab without a
+  click on it, and no path that carries an enablement from an opener to a popup it
+  opened;
+- the **site permission** the opener's click asked for (`https://example.test/*`) is
+  Firefox's per-origin permission, but this bridge's boundary is one record per tab.
+  A popup on the same origin that nobody clicked is not in `librewolf_tabs` as
+  enabled, and every acting verb refuses with the tab id to click;
+- the **refs** of the opener's outline name elements of the opener's document, not the
+  popup's. A ref taken before the popup opened is refused against the popup.
+
+**To enable a popup**, click the extension's toolbar button *on the popup itself*. A
+popup window has its own toolbar, and the button is in it; the click is what asks for
+that page's permission and what records the enablement. `librewolf_tabs` reports
+`opened_from` — the tab a popup or a `target=_blank` tab came from, as the browser
+reports it — and `opened_from_enabled`; both are provenance, so a reader can tell that
+the tab is the one the page just opened, and that it still needs its own click. The
+`librewolf_status` record of such a tab carries the same fact as `opened_from` and a
+note saying that provenance is not enablement.
+
+What the bridge does **not** do: follow a popup, enable it, or read it because its
+opener was enabled. Nor does it close a popup, or move one into a tab. A tab that a
+popup opens is invisible until it is clicked, except as a title and an id in
+`librewolf_tabs`.
+
+### Downloads by ref, and a region of a capture
+
+`librewolf_download` names **one** target: a `url`, or a `ref` from
+`librewolf_structure`. A ref is resolved **inside the page**, against the document it
+was handed out for, to an absolute http(s) address on the document's own origin — a
+link's `href`, or an element's `src`/`currentSrc`. Only that address crosses back; the
+element does not, and nothing is written to it. Another origin is refused in the page
+and again in the background, because the request would carry this browser's cookies for
+that host. A ref from an earlier outline, or from another document, is refused; a call
+naming both a url and a ref is refused here, before anything is sent.
+
+`librewolf_screenshot` takes an optional `region` — `{x, y, w, h}` in CSS pixels,
+whole numbers, `x`/`y` non-negative, `w`/`h` at least one. The region must fit the
+viewport the tab reports, or the call is refused and says the viewport's size: bring
+the part you want into view with `librewolf_scroll` first. The crop is drawn by the
+browser's own canvas at the tab's device pixel ratio; a browser without
+`createImageBitmap`/`OffscreenCanvas` refuses rather than saving the whole viewport
+under a region's name. The capture's own limits are unchanged — it is still of the
+window's visible tab, checked before and after, and still not atomically bound to it.
+
 ## Verify
 
 ```bash
@@ -180,6 +230,13 @@ beside it as a witness that must still fail:
 
 ```bash
 bash tests/librewolf/js/run.sh      # 309 checks, no browser, no network
+```
+
+The code-generating functions added for popups, download-by-ref and regions have a
+small harness of their own, in this checkout where the one above is not:
+
+```bash
+node librewolf/extension/selftest.js   # 10 checks, no browser, no network
 ```
 
 That harness is a *fake browser*, not a mocked function: it has a tab list, a

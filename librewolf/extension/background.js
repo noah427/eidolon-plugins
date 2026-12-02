@@ -348,6 +348,10 @@ browser.browserAction.onClicked.addListener(async (tab) => {
         time_origin: again.time_origin,
         confirmed: true,
         enabled_at_ms: Date.now(),
+        // Provenance from the browser, not a grant: a popup or a target=_blank tab knows
+        // which tab opened it, and the host says so in the tab's record. Nothing here
+        // enables the opener, or the opener's origin, and no permission is inherited.
+        opener_tab_id: typeof tab.openerTabId === "number" && tab.openerTabId !== id ? tab.openerTabId : null,
     });
     log("enabled tab", id, "on", origin, "as generation", generation);
     connect();
@@ -649,14 +653,22 @@ async function runTabs(id) {
     }
     const listed = (tabs || [])
         .filter((t) => t && typeof t.id === "number")
-        .map((t) => ({
-            tab_id: t.id,
-            title: t.title || "",
-            enabled: enabled.has(t.id),
-        }));
+        .map((t) => {
+            const from = typeof t.openerTabId === "number" ? t.openerTabId : null;
+            return {
+                tab_id: t.id,
+                title: t.title || "",
+                enabled: enabled.has(t.id),
+                // Where this tab came from, when the browser knows: a popup or a link that
+                // opened a new tab. It is reported and nothing else — it enables nothing and
+                // inherits nothing.
+                opened_from: from,
+                opened_from_enabled: from !== null && enabled.has(from),
+            };
+        });
     reply(id, null, true, {
         tabs: listed,
-        note: "an inventory of this browser's tabs — title and id, and whether each one is enabled — and nothing more: listing a tab enables nothing, reads nothing, and grants nothing",
+        note: "an inventory of this browser's tabs — title and id, whether each one is enabled, and (opened_from) the tab a popup or a target=_blank link came from — and nothing more: listing a tab enables nothing, reads nothing, and grants nothing. A tab a page opened is its own tab: the opener's click, and the site permission that click asked for, do not extend to it. To enable it, click the extension's toolbar button on the popup itself — a popup window has its own toolbar, and the button is there. A popup that is not in this list is in another window.",
     });
 }
 
@@ -964,6 +976,10 @@ async function runSubmit(id, entry, args) {
 /// on both samples. The window is pinned so a MOVE cannot slip through; a same-window switch
 /// is a residual, and it is written down rather than papered over.
 async function runScreenshot(id, entry, args) {
+    const region = regionOf(args.region);
+    if (region && region.error) {
+        return reply(id, entry, false, null, region.error);
+    }
     const stale = () => enabled.get(entry.tab_id) !== entry;
     const activeIn = async (windowId) => {
         try {
@@ -1032,6 +1048,34 @@ async function runScreenshot(id, entry, args) {
         );
     }
 
+    // A region is honoured here, after the capture and before the re-checks below: the crop
+    // is drawn by the browser's own canvas, and the viewport it is measured against is read
+    // from the document this request names. Every check below is then re-run on the cropped
+    // result, so a change during either await still fails closed.
+    let image = data;
+    let regionOut = null;
+    if (region) {
+        const vp = await inject(entry, viewportCode(), "screenshot");
+        if (!vp.ok) return reply(id, entry, false, null, vp.error);
+        if (vp.page.error) return reply(id, entry, false, null, String(vp.page.error));
+        const vw = Number(vp.page.width);
+        const vh = Number(vp.page.height);
+        if (!Number.isFinite(vw) || !Number.isFinite(vh) || region.x + region.w > vw || region.y + region.h > vh) {
+            return reply(
+                id,
+                entry,
+                false,
+                null,
+                "region " + region.x + "," + region.y + " " + region.w + "x" + region.h +
+                    " does not fit the tab's viewport (" + vw + "x" + vh + " CSS pixels); scroll it into view with librewolf_scroll, or name a region inside the viewport — nothing was captured",
+            );
+        }
+        const cropped = await cropPng(data, region, vp.page.dpr);
+        if (cropped.error) return reply(id, entry, false, null, cropped.error);
+        image = cropped.data;
+        regionOut = { x: region.x, y: region.y, w: region.w, h: region.h };
+    }
+
     // Everything again, because an await is a window: an enablement can end, the operator
     // can switch tabs, and the document can be replaced while the pixels are being read.
     if (stale()) {
@@ -1068,7 +1112,8 @@ async function runScreenshot(id, entry, args) {
     reply(id, entry, true, {
         tab_id: entry.tab_id,
         url: entry.url,
-        image: data,
+        image: image,
+        region: regionOut,
         untrusted: true,
     });
 }
@@ -1085,10 +1130,38 @@ async function runDownload(id, entry, args) {
         const id = await probe(entry.tab_id);
         return id && id.nonce === entry.nonce && id.time_origin === entry.time_origin;
     };
-    if (typeof args.url !== "string" || args.url.length === 0) {
-        return reply(id, entry, false, null, "download needs a url");
+    if (typeof args.url !== "string" && (args.ref === undefined || args.ref === null || args.ref === "")) {
+        return reply(
+            id,
+            entry,
+            false,
+            null,
+            "download needs a url, or a ref from librewolf_structure naming a link or an element with a source",
+        );
     }
-    if (originOf(args.url) !== entry.origin) {
+    if (typeof args.url === "string" && args.url.length > 0 && args.ref !== undefined && args.ref !== null && args.ref !== "") {
+        return reply(id, entry, false, null, "download names one target: a url or a ref, not both");
+    }
+    // A ref is resolved in the page, against the document this request names, and to an
+    // absolute http(s) URL on the document's own origin. Only the resolved URL leaves the
+    // page — the element itself does not, and nothing is written to it.
+    let url = typeof args.url === "string" ? args.url : "";
+    let ref = null;
+    if (!url) {
+        ref = refOf(args.ref);
+        if (ref === null) {
+            return reply(id, entry, false, null, "download's ref must be " + REF_HINT);
+        }
+        const got = await inject(entry, downloadTargetCode(entry, ref), "download");
+        if (!got.ok) return reply(id, entry, false, null, got.error);
+        if (got.page.error) return reply(id, entry, false, null, String(got.page.error));
+        if (typeof got.page.url !== "string" || got.page.url.length === 0) {
+            return reply(id, entry, false, null, "the element named by that ref yielded no address; nothing was downloaded");
+        }
+        url = got.page.url;
+        noteLiveUrl(entry, got.page.href);
+    }
+    if (originOf(url) !== entry.origin) {
         return reply(
             id,
             entry,
@@ -1127,7 +1200,7 @@ async function runDownload(id, entry, args) {
     if (stale()) {
         return reply(id, entry, false, null, "this tab's enablement changed while its document was being checked; nothing was downloaded");
     }
-    const options = { url: args.url, saveAs: args.save_as !== false };
+    const options = { url: url, saveAs: args.save_as !== false };
     if (typeof args.filename === "string" && args.filename.length > 0) options.filename = args.filename;
     if (typeof args.conflict_action === "string" && args.conflict_action.length > 0) {
         options.conflictAction = args.conflict_action;
@@ -1140,7 +1213,10 @@ async function runDownload(id, entry, args) {
     }
     reply(id, entry, true, {
         tab_id: entry.tab_id,
-        url: args.url,
+        url: url,
+        // Which ref the url was resolved from, when one was named: the answer says
+        // what the element pointed at, not that it was the element that was downloaded.
+        resolved_from: ref === null ? null : String(args.ref),
         download_id: typeof downloadId === "number" ? downloadId : null,
         started: true,
         save_as: options.saveAs === true,
@@ -1976,6 +2052,115 @@ function scrollCode(entry, ref, dy, dx) {
 /// The target is resolved and checked *here*, against the document this request
 /// names, and nothing navigates in this run: the background moves the tab after
 /// the answer is sent.
+/// The address one ref names: a link's `href`, or an element's `src`/`currentSrc` (an
+/// image, a media element, a download link). The page resolves it to an absolute URL and
+/// refuses anything that is not http(s) on the document's own origin — so the download's own
+/// origin check is made here as well as in the background. What crosses back is the address
+/// and nothing of the element.
+function downloadTargetCode(entry, ref) {
+    const label = "e" + (ref.index + 1) + "-" + ref.snapshot;
+    return actionCode(
+        entry,
+        `${refLookup(ref.index, label, ref.snapshot)}        const raw = (typeof el.href === "string" && el.href)
+            || (typeof el.currentSrc === "string" && el.currentSrc)
+            || (typeof el.src === "string" && el.src)
+            || (el.getAttribute && el.getAttribute("src"))
+            || "";
+        if (!raw) {
+            return Object.assign({}, identity, { error: "element ${label} is a " + ((el.localName || "").toLowerCase()) + " with no href or src, so there is nothing to download from it" });
+        }
+        let target;
+        try {
+            target = new URL(raw, location.href);
+        } catch (e) {
+            return Object.assign({}, identity, { error: "element ${label} carries an address that cannot be resolved" });
+        }
+        if (target.protocol !== "http:" && target.protocol !== "https:") {
+            return Object.assign({}, identity, { error: "element ${label} points at a " + target.protocol + " address; only http(s) is downloaded" });
+        }
+        if (target.origin !== new URL(location.href).origin) {
+            return Object.assign({}, identity, { error: "element ${label} points at another origin (" + target.origin + "); a download is requested with this browser\\'s own cookies, so only the enabled tab\\'s own origin is used" });
+        }
+        return Object.assign({}, identity, { url: target.href });`,
+    );
+}
+
+/// What the tab's viewport is, as CSS pixels, so a region can be checked against it before
+/// anything is cropped. `devicePixelRatio` comes along because the captured PNG is in device
+/// pixels: the crop has to be scaled by it, or a region on a HiDPI screen is a quarter of it.
+function viewportCode() {
+    return `(() => {
+        const identity = ${IDENTITY};
+        try {
+            return Object.assign({}, identity, {
+                width: window.innerWidth,
+                height: window.innerHeight,
+                dpr: window.devicePixelRatio || 1,
+            });
+        } catch (e) {
+            return Object.assign({}, identity, { error: String(e) });
+        }
+    })()`;
+}
+
+/// A region argument, checked the same way the host checks it: `{x, y, w, h}` of whole CSS
+/// pixels, `x`/`y` non-negative, `w`/`h` at least one. Anything else is an error object and
+/// never becomes a region — the host refuses the same shapes, and this half does not rely on
+/// having been handed a good one.
+function regionOf(v) {
+    if (v === undefined || v === null) return null;
+    if (typeof v !== "object" || Array.isArray(v)) {
+        return { error: "region must be an object {x, y, w, h} of CSS pixels; nothing was captured" };
+    }
+    const nums = ["x", "y", "w", "h"].map((k) => Number(v[k]));
+    if (!nums.every((n) => Number.isInteger(n))) {
+        return { error: "region.x, region.y, region.w and region.h must all be whole numbers of CSS pixels; nothing was captured" };
+    }
+    const x = nums[0];
+    const y = nums[1];
+    const w = nums[2];
+    const h = nums[3];
+    if (x < 0 || y < 0) return { error: "region.x and region.y must be non-negative; nothing was captured" };
+    if (w < 1 || h < 1) return { error: "region.w and region.h must be at least one pixel; nothing was captured" };
+    if (w > 20000 || h > 20000) {
+        return { error: "region.w and region.h must be at most 20000 pixels; nothing was captured" };
+    }
+    return { x: x, y: y, w: w, h: h };
+}
+
+/// Crop a captured PNG data URL to `region` CSS pixels. The drawing is the browser's — an
+/// `OffscreenCanvas` and an image bitmap — so the pixels are decoded by the same engine that
+/// produced them; this function's own arithmetic is the scaling by `dpr`, and a browser
+/// without those APIs is refused rather than handed the whole viewport under a region's name.
+async function cropPng(dataUrl, region, dpr) {
+    if (typeof createImageBitmap !== "function" || typeof OffscreenCanvas !== "function") {
+        return { error: "this browser cannot crop a capture (no createImageBitmap or OffscreenCanvas), so a region cannot be honoured here; nothing is returned rather than the whole viewport under a region's name" };
+    }
+    const scale = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+    const sx = Math.round(region.x * scale);
+    const sy = Math.round(region.y * scale);
+    const sw = Math.max(1, Math.round(region.w * scale));
+    const sh = Math.max(1, Math.round(region.h * scale));
+    try {
+        const blob = await (await fetch(dataUrl)).blob();
+        const bitmap = await createImageBitmap(blob);
+        const canvas = new OffscreenCanvas(sw, sh);
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return { error: "this browser gave no 2D canvas to crop the capture with; nothing is returned" };
+        ctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, sw, sh);
+        const cropped = await canvas.convertToBlob({ type: "image/png" });
+        const data = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result));
+            reader.onerror = () => reject(reader.error);
+            reader.readAsDataURL(cropped);
+        });
+        return { data: data };
+    } catch (e) {
+        return { error: "the capture could not be cropped to that region: " + (e && e.message ? e.message : e) };
+    }
+}
+
 function navigateCode(entry, url) {
     return actionCode(
         entry,

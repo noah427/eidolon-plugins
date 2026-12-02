@@ -1028,6 +1028,141 @@ fn a_download_carries_its_url_and_arguments() {
 }
 
 #[test]
+fn a_download_is_named_one_way_by_url_or_by_ref_and_a_ref_is_carried() {
+    let mut host = Host::start();
+    host.hello();
+    host.enabled(1, "https://example.com/a", 100.0);
+    host.wait_enabled();
+
+    // Neither target: refused by the host, and nothing is sent to the extension.
+    let neither = host.call("download", json!({"tab_id": 7}));
+    assert_eq!(neither["ok"], json!(false));
+    assert!(
+        neither["error"].as_str().unwrap().contains("url, or a ref from librewolf_structure"),
+        "{neither}"
+    );
+    // Both: also refused here, rather than leaving two orders to the page-facing half.
+    let both = host.call(
+        "download",
+        json!({"tab_id": 7, "url": "https://example.com/x", "ref": "e2-abcd1234"}),
+    );
+    assert_eq!(both["ok"], json!(false));
+    assert!(both["error"].as_str().unwrap().contains("not both"), "{both}");
+    assert!(
+        host.inbox.try_recv().is_err(),
+        "a refused download must not become a command for the extension"
+    );
+
+    // By ref: the ref is carried to the extension, and the answer says which element the
+    // url was resolved from.
+    let port = host.port;
+    let token = host.token.clone();
+    let caller = std::thread::spawn(move || {
+        request(
+            port,
+            "POST",
+            "/call",
+            Some(&token),
+            Some(
+                &json!({"method": "download", "args": {"tab_id": 7, "ref": "e2-abcd1234",
+                        "save_as": false}})
+                .to_string(),
+            ),
+        )
+    });
+    let cmd = host.command();
+    assert_eq!(cmd["op"], json!("download"));
+    assert_eq!(cmd["args"]["ref"], json!("e2-abcd1234"));
+    assert_eq!(cmd["args"]["url"], json!(null));
+    let id = cmd["id"].as_u64().unwrap();
+    host.send(
+        json!({"v": 2, "type": "result", "id": id, "ok": true, "tab_id": 7,
+                     "generation": 1, "time_origin": 100.0, "nonce": "nonce-of-generation-1",
+                     "result": {"tab_id": 7, "url": "https://example.com/report.pdf",
+                                "resolved_from": "e2-abcd1234", "download_id": 4,
+                                "started": true, "save_as": false}}),
+    );
+    let (_, body) = caller.join().unwrap();
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["ok"], json!(true), "{body}");
+    assert_eq!(v["result"]["url"], json!("https://example.com/report.pdf"), "{body}");
+    assert_eq!(v["result"]["resolved_from"], json!("e2-abcd1234"), "{body}");
+}
+
+#[test]
+fn a_screenshot_region_is_carried_echoed_and_a_malformed_one_is_refused() {
+    let mut host = Host::start();
+    host.hello();
+    host.enabled(1, "https://example.com/a", 100.0);
+    host.wait_enabled();
+
+    let dir = private_shot_dir();
+    let path = dir.join("region.png");
+    let body = screenshot_call(
+        &mut host,
+        json!({"tab_id": 7, "path": path.to_string_lossy(),
+               "region": {"x": 10, "y": 20, "w": 100, "h": 50}}),
+        json!({"tab_id": 7, "url": "https://example.com/a", "image": ONE_PIXEL_PNG,
+               "region": {"x": 10, "y": 20, "w": 100, "h": 50}}),
+    );
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["ok"], json!(true), "{body}");
+    assert_eq!(v["result"]["region"], json!({"x": 10, "y": 20, "w": 100, "h": 50}), "{body}");
+    assert!(std::fs::metadata(&path).is_ok(), "the cropped capture was written where it was named");
+
+    // A malformed region never becomes a command.
+    for bad in [
+        json!({"x": 0, "y": 0, "w": 0, "h": 5}),
+        json!({"x": -1, "y": 0, "w": 5, "h": 5}),
+        json!({"x": 0, "y": 0, "w": 1.5, "h": 5}),
+        json!("10,20,100,50"),
+    ] {
+        let refused = host.call("screenshot", json!({"tab_id": 7, "region": bad}));
+        assert_eq!(refused["ok"], json!(false), "{refused}");
+        let err = refused["error"].as_str().unwrap();
+        assert!(err.contains("region"), "{refused}");
+    }
+    assert!(
+        host.inbox.try_recv().is_err(),
+        "a refused region must not become a command for the extension"
+    );
+}
+
+#[test]
+fn a_tab_record_says_which_tab_it_was_opened_from() {
+    let mut host = Host::start();
+    host.hello();
+    // A popup (tab 12) opened by tab 7, and a tab a person opened in the ordinary way (tab 13).
+    host.state(
+        json!([
+            {"tab_id": 7, "url": "https://example.com/a", "title": "A page",
+             "origin": "https://example.com", "generation": 1, "time_origin": 100.0,
+             "nonce": "nonce-of-generation-1", "confirmed": true, "opener_tab_id": null,
+             "enabled_at_ms": 1},
+            {"tab_id": 12, "url": "https://example.com/popup", "title": "A popup",
+             "origin": "https://example.com", "generation": 2, "time_origin": 200.0,
+             "nonce": "nonce-of-generation-2", "confirmed": true, "opener_tab_id": 7,
+             "enabled_at_ms": 2},
+        ]),
+        Value::Null,
+    );
+    host.wait_state(&[(7, 1, true), (12, 2, true)]);
+
+    let status = host.call("status", json!({}));
+    let tabs = status["result"]["tabs"].as_array().unwrap();
+    let popup = tabs.iter().find(|t| t["tab_id"] == json!(12)).unwrap();
+    assert_eq!(popup["opened_from"], json!(7), "{status}");
+    // Provenance, said as provenance: the answer carries the instruction that the opener's
+    // click does not cover this tab.
+    let note = popup["note"].as_str().unwrap_or("");
+    assert!(note.contains("provenance, not enablement"), "{status}");
+    assert!(note.contains("own click"), "{status}");
+    let ordinary = tabs.iter().find(|t| t["tab_id"] == json!(7)).unwrap();
+    assert_eq!(ordinary["opened_from"], json!(null), "{status}");
+    assert_eq!(ordinary["note"], json!(""), "{status}");
+}
+
+#[test]
 fn document_ready_is_a_level_edge_with_a_filter_scoped_cursor() {
     let mut host = Host::start();
     host.hello();
