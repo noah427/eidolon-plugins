@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "eidolon librewolf bridge",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Let eidolon work with the tabs you enable with a click: an inventory of titles and ids, and read, act, navigate on the ones you enabled. Nothing is enabled without the click, and a cross-origin navigation ends it.",
   "browser_specific_settings": {
     "gecko": {

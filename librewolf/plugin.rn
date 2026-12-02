@@ -4,8 +4,8 @@
 pub fn manifest() {
     #{
         name: "librewolf",
-        version: "0.3.0",
-        description: "work with the tabs a person enables in their own LibreWolf session by clicking the extension's toolbar button on each one: an inventory of every tab by title and id, and read, outline, click, type, scroll, navigate and go back on an enabled one",
+        version: "0.4.0",
+        description: "work with the tabs a person enables in their own LibreWolf session by clicking the extension's toolbar button on each one: an inventory of every tab by title and id, and read, outline, click, type, send a key or chord, scroll, navigate and go back on an enabled one",
         // No `service:` block, on purpose. The process that has to be running is
         // the native messaging host LibreWolf spawns because the extension names
         // it — and `eidolon plugins service start` cannot start a browser. What
@@ -35,7 +35,7 @@ pub fn manifest() {
         },
         claims: #{
             tools: [
-                "status", "tabs", "read", "structure", "field_value", "click", "type",
+                "status", "tabs", "read", "structure", "field_value", "click", "type", "key",
                 "select", "set_checked", "submit", "screenshot", "download", "events", "watch",
                 "scroll", "navigate", "back", "detach",
             ],
