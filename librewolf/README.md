@@ -17,7 +17,7 @@ of our own, no JS injection, and no browsing on the assistant's behalf.
 | `librewolf_select` | choose the option(s) of one `<select>`, by ref |
 | `librewolf_set_checked` | put one checkbox or radio into the state you want |
 | `librewolf_submit` | submit one `<form>` by its own `requestSubmit` |
-| `librewolf_screenshot` | a picture of one enabled tab's visible viewport, or one `region` of it |
+| `librewolf_screenshot` | a picture of one enabled tab's visible viewport, one `region` of it, or one element named by a `ref` |
 | `librewolf_download` | download one artifact the tab's own session can fetch, by url or by a `ref` |
 | `librewolf_events` | sample a declared browser event, or read its bounded delta |
 | `librewolf_watch` | install one DOM-presence observer on an enabled tab, and return its filter and cursor |
@@ -177,13 +177,20 @@ extends to it:
 - the **refs** of the opener's outline name elements of the opener's document, not the
   popup's. A ref taken before the popup opened is refused against the popup.
 
-**To enable a popup**, click the extension's toolbar button *on the popup itself*. A
-popup window has its own toolbar, and the button is in it; the click is what asks for
-that page's permission and what records the enablement. `librewolf_tabs` reports
-`opened_from` — the tab a popup or a `target=_blank` tab came from, as the browser
-reports it — and `opened_from_enabled`; both are provenance, so a reader can tell that
-the tab is the one the page just opened, and that it still needs its own click. The
-`librewolf_status` record of such a tab carries the same fact as `opened_from` and a
+**To enable a popup**, click the extension's toolbar button *on the popup itself*,
+**when the popup has a toolbar showing the button**. A popup window carries whatever
+chrome the `window.open` features asked for; `toolbar=no`, or a popup opened without a
+toolbar, leaves nowhere to click, and the bridge cannot enable that tab from here — it
+does not follow a popup, and it does not move one into a tab. `librewolf_tabs` already
+queries every window (`tabs.query({})` has no window filter), so a popup that is *not*
+in the list is not hidden in another window: it may have no toolbar, it may be a
+private-window tab this extension is not allowed to see, or it may be gone. In a hidden
+toolbar case, open the same address in an ordinary tab and click the button there.
+`librewolf_tabs` reports `opened_from` — the tab a popup or a `target=_blank` tab came
+from, as the browser reports it — and `opened_from_enabled`; both are provenance, so a
+reader can tell that the tab is the one the page just opened, and that it still needs
+its own click. The `librewolf_status` record of such a tab carries the same fact as
+`opened_from` and a
 note saying that provenance is not enablement.
 
 What the bridge does **not** do: follow a popup, enable it, or read it because its
@@ -202,14 +209,36 @@ and again in the background, because the request would carry this browser's cook
 that host. A ref from an earlier outline, or from another document, is refused; a call
 naming both a url and a ref is refused here, before anything is sent.
 
+Credentials embedded in an address (`https://user:secret@example.test/...`) are not
+part of an origin, so they would pass the origin check; a download carries them and the
+browser writes them into its own download record. They are refused, by url and by ref,
+in the page and again in the background. A redirect after the first same-origin request
+is still the browser's to follow, and the answer does not claim to confine where the
+bytes finally come from.
+
 `librewolf_screenshot` takes an optional `region` — `{x, y, w, h}` in CSS pixels,
-whole numbers, `x`/`y` non-negative, `w`/`h` at least one. The region must fit the
-viewport the tab reports, or the call is refused and says the viewport's size: bring
-the part you want into view with `librewolf_scroll` first. The crop is drawn by the
-browser's own canvas at the tab's device pixel ratio; a browser without
-`createImageBitmap`/`OffscreenCanvas` refuses rather than saving the whole viewport
-under a region's name. The capture's own limits are unchanged — it is still of the
-window's visible tab, checked before and after, and still not atomically bound to it.
+whole numbers, `x`/`y` non-negative, `w`/`h` at least one — **or** an optional `ref`
+from `librewolf_structure`, and not both. A ref is the way to capture an element
+without computing coordinates: the page scrolls it into view (centred, or aligned to
+its top when it is taller than the viewport), clips its border box to the visible
+viewport, and refuses rather than guessing when the element is not rendered, cannot be
+brought into view, is covered at its centre by another element, or moves while the
+picture is taken. A partly covered target is still captured, with `occluded: true` and
+the `visible_fraction` of sampled points that hit it, so the answer never presents an
+occluder as the target. The answer's `region` is the rectangle the bytes actually are
+of, not the caller's request. A region must fit the viewport the tab reports, or the
+call is refused and says the viewport's size: bring the part you want into view with
+`librewolf_scroll` first, or use a ref.
+
+The crop is drawn by the browser's own canvas. Its scale is **measured from the
+captured bitmap** against the viewport in CSS pixels, not assumed to be
+`devicePixelRatio`: a bitmap rounded to whole device pixels, a fractional display
+scale or browser zoom can all make `bitmap.width / viewport.width` differ from `dpr`,
+and using `dpr` there crops the wrong rectangle or past the bitmap's edge. The measured
+`pixel_scale` is in the answer. A browser without `createImageBitmap`/`OffscreenCanvas`
+refuses rather than saving the whole viewport under a region's name. The capture's own
+limits are unchanged — it is still of the window's visible tab, checked before and
+after, and still not atomically bound to it.
 
 ## Verify
 
@@ -232,11 +261,24 @@ beside it as a witness that must still fail:
 bash tests/librewolf/js/run.sh      # 309 checks, no browser, no network
 ```
 
-The code-generating functions added for popups, download-by-ref and regions have a
-small harness of their own, in this checkout where the one above is not:
+The code-generating functions added for popups, download-by-ref, screenshot-by-ref and
+regions have a small harness of their own, in this checkout where the one above is not:
 
 ```bash
-node librewolf/extension/selftest.js   # 10 checks, no browser, no network
+node librewolf/extension/selftest.js   # 28 checks, no browser, no network
+```
+
+The two pieces that only a browser can prove — that a ref is scrolled into a real
+viewport and clipped to it, and that a crop's returned bytes really are the pixels of
+the rectangle it was given — have a real-browser test. It extracts those functions
+unmodified from `background.js` and runs them in an isolated headless Chromium with a
+throwaway profile (`CHROMIUM` overrides the binary). It draws four distinct colour
+quadrants, crops each, and reads the returned pixels; it also crops a bitmap of a
+different size to prove the scale is measured, not taken from `devicePixelRatio`. It
+does not load the extension, touch a profile, or use the network:
+
+```bash
+node librewolf/extension/browser_test.js
 ```
 
 That harness is a *fake browser*, not a mocked function: it has a tab list, a
@@ -703,7 +745,7 @@ toolbar button.
 - **One bridge per machine.** The host binds 127.0.0.1:8091; a second LibreWolf
   profile that spawns a second host finds the port taken and **exits** with the
   reason, rather than attaching to the instance that holds it.
-- **A capture is not atomically bound to the tab you enabled.** `librewolf_screenshot` captures the tab its window is showing — `captureVisibleTab` has no argument naming the surface it captured — and it re-reads that window and its visible tab before and after the capture, refusing a tab that moved to another window. It cannot tell a tab that switched away and came back within the same window between those two samples from one that never moved, so a picture is *evidence of what was on screen*, not proof that the tab it names was the only thing that could have been. Every capture's answer says so in its own `limitation` field.
+- **A capture is not atomically bound to the tab you enabled.** `librewolf_screenshot` captures the tab its window is showing — `captureVisibleTab` has no argument naming the surface it captured — and it re-reads that window and its visible tab before and after the capture, refusing a tab that moved to another window. It cannot tell a tab that switched away and came back within the same window between those two samples from one that never moved, so a picture is *evidence of what was on screen*, not proof that the tab it names was the only thing that could have been. Every capture's answer says so in its own `limitation` field. A capture by `ref` is of the element's visible rectangle after the page scrolled it into view: an element covered at its centre is refused rather than photographed as its occluder, partial coverage is reported as `occluded` with a `visible_fraction`, and a target or viewport that changes between the measurement and the pixels is refused.
 - **Page text is untrusted data.** Every answer says so. Nothing in it is
   interpreted, stored, or put back into a page.
 - **This host outlives nothing.** It exits when the browser closes the native

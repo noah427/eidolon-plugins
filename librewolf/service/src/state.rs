@@ -1058,8 +1058,20 @@ impl Bridge {
         // A region is checked here, before it becomes a command: a malformed one is a
         // caller's mistake, not something to send to a page-facing half and interpret.
         let region = region_arg(args.get("region"))?;
+        // A ref is the other way to name one area: the element's own rectangle, scrolled
+        // into view by the page-facing half. One area, named one way.
+        let ref_ = ref_arg(args.get("ref"))?;
+        if !region.is_null() && !ref_.is_null() {
+            return Err(
+                "screenshot names one area: a ref or a region, not both; nothing was captured"
+                    .into(),
+            );
+        }
         let out = self
-            .bounded_command("screenshot", json!({ "tab_id": tab_id, "region": region }))
+            .bounded_command(
+                "screenshot",
+                json!({ "tab_id": tab_id, "region": region.clone(), "ref": ref_.clone() }),
+            )
             .await?;
         let data = out
             .get("image")
@@ -1095,9 +1107,19 @@ impl Bridge {
             "url": out.get("url").cloned().unwrap_or(Value::Null),
             "path": path.to_string_lossy(),
             "bytes": png.len(),
-            // Echoed, not inferred: a caller that asked for a region is told which one the
-            // bytes are of, or that the whole viewport was captured instead.
-            "region": region,
+            // Echoed from the extension, not inferred: the rectangle the bytes actually are
+            // of, after any scroll and viewport clipping the page-facing half did. A caller
+            // that asked for a region gets that region back; one that named a ref gets the
+            // element's rectangle, which it could not have computed itself.
+            "region": out.get("region").cloned().unwrap_or(region),
+            "ref": out.get("ref").cloned().unwrap_or(ref_),
+            // Measured from the captured bitmap against the viewport, in device pixels per
+            // CSS pixel — not assumed from devicePixelRatio.
+            "pixel_scale": out.get("pixel_scale").cloned().unwrap_or(Value::Null),
+            // For a ref: whether anything was drawn over part of the target, and the share
+            // of sampled points that hit it. Null for a plain region or the whole viewport.
+            "occluded": out.get("occluded").cloned().unwrap_or(Value::Null),
+            "visible_fraction": out.get("visible_fraction").cloned().unwrap_or(Value::Null),
             // Said in the answer, not only in a comment: the operator has to know that a
             // capture is not atomically bound to the enabled tab.
             "limitation": "the picture is of the window's visible tab, checked before and after the capture. It is NOT atomically bound to the enabled tab: a tab that switches away and back within the same window between those checks is indistinguishable from one that never moved. A tab that MOVED to another window is refused.",
@@ -1473,6 +1495,42 @@ pub fn region_arg(given: Option<&Value>) -> Result<Value, String> {
         return Err("region.w and region.h must be at most 20000 pixels; nothing was captured".into());
     }
     Ok(json!({ "x": x, "y": y, "w": w, "h": h }))
+}
+
+/// A ref from `librewolf_structure`, as `e<index>-<snapshot>`: the shape both halves agree
+/// on. The index and the snapshot are checked against the document by the page-facing half;
+/// this is only the check that a malformed ref never leaves this host as a command.
+pub fn ref_arg(given: Option<&Value>) -> Result<Value, String> {
+    let Some(given) = given else { return Ok(Value::Null) };
+    if given.is_null() {
+        return Ok(Value::Null);
+    }
+    let Some(text) = given.as_str() else {
+        return Err(
+            "screenshot's ref must be a ref like e12-ab12cd34 from librewolf_structure; nothing was captured"
+                .into(),
+        );
+    };
+    let valid = text
+        .strip_prefix('e')
+        .and_then(|rest| rest.split_once('-'))
+        .map(|(index, snapshot)| {
+            !index.is_empty()
+                && index.bytes().all(|b| b.is_ascii_digit())
+                && index.parse::<u32>().map(|n| n >= 1 && n <= 4000).unwrap_or(false)
+                && (4..=16).contains(&snapshot.len())
+                && snapshot
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+        .unwrap_or(false);
+    if !valid {
+        return Err(format!(
+            "screenshot's ref must be a ref like e12-ab12cd34 from librewolf_structure, and {} is not one; nothing was captured",
+            quote(text)
+        ));
+    }
+    Ok(Value::String(text.to_string()))
 }
 
 /// `Some(max)` from the caller, clamped into `[1, cap]`; the default when absent

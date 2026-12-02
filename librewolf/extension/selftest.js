@@ -149,6 +149,159 @@ const resolve = (href) =>
     check("regionOf refuses a region that is not an object", notAnObject && typeof notAnObject.error === "string", JSON.stringify(notAnObject));
 }
 
+// ---- a ref is scrolled into view and measured against the viewport -------------
+//
+// `targetRectCode` is run as generated, against a fake page, so the checks it makes are the
+// ones the browser half makes: a ref that is not this document's, an element that is not
+// rendered or cannot be brought into view, an occluder, and the clipping to the viewport.
+
+function targetPage(opts) {
+    const o = opts || {};
+    let rect = o.rect;
+    const el = {
+        localName: "div",
+        isConnected: true,
+        getBoundingClientRect: () => rect,
+        scrollIntoView: (options) => {
+            el.__scrolled = options;
+            if (o.after) rect = o.after;
+        },
+        contains: (node) => node === el,
+    };
+    return {
+        el,
+        URL,
+        document: {
+            elementFromPoint: (px, py) => (o.hit ? o.hit(px, py, el) : el),
+        },
+        location: { href: entry.url },
+        performance: { timeOrigin: entry.time_origin },
+        window: {
+            innerWidth: o.vw || 1280,
+            innerHeight: o.vh || 800,
+            devicePixelRatio: o.dpr || 2,
+            getComputedStyle: () => ({ display: o.display || "block", visibility: "visible", opacity: "1", pointerEvents: o.pointerEvents || "auto" }),
+        },
+        __eidolon_doc_nonce: entry.nonce,
+        __eidolon_refs: { nonce: entry.nonce, snapshot: "abcd1234", els: [el] },
+    };
+}
+
+function runTarget(opts, scroll, refOverride) {
+    const page = targetPage(opts);
+    const code = fn("targetRectCode")(entry, refOverride || ref, scroll);
+    const got = vm.runInNewContext(code, page);
+    return { got, page };
+}
+
+{
+    const { got, page } = runTarget(
+        { rect: { left: 10, top: 3000, right: 130, bottom: 3080, width: 120, height: 80 },
+          after: { left: 10, top: 100, right: 130, bottom: 180, width: 120, height: 80 } },
+        true,
+    );
+    check("a ref below the fold is scrolled into view, centred", page.el.__scrolled && page.el.__scrolled.block === "center", JSON.stringify(page.el.__scrolled));
+    check(
+        "the rectangle is the element's after the scroll, in whole CSS pixels",
+        got.rect && got.rect.x === 10 && got.rect.y === 100 && got.rect.w === 120 && got.rect.h === 80,
+        JSON.stringify(got),
+    );
+    check("the viewport and its dpr come back with the rectangle", got.viewport && got.viewport.width === 1280 && got.viewport.height === 800 && got.viewport.dpr === 2, JSON.stringify(got.viewport));
+    check("an unoccluded target is not reported as occluded", got.occluded === false && got.visible_fraction === 1, JSON.stringify(got));
+}
+{
+    const { got } = runTarget(
+        { rect: { left: -50, top: -20, right: 90, bottom: 40, width: 140, height: 60 } },
+        false,
+    );
+    check(
+        "a target hanging off the viewport is clipped to the visible part",
+        got.rect && got.rect.x === 0 && got.rect.y === 0 && got.rect.w === 90 && got.rect.h === 40,
+        JSON.stringify(got),
+    );
+}
+{
+    const { got, page } = runTarget(
+        { rect: { left: 0, top: 300, right: 120, bottom: 3020, width: 120, height: 2720 },
+          after: { left: 0, top: 0, right: 120, bottom: 2720, width: 120, height: 2720 } },
+        true,
+    );
+    check("a target taller than the viewport is aligned to its top, not centred", page.el.__scrolled && page.el.__scrolled.block === "start", JSON.stringify(page.el.__scrolled));
+    check("and the visible part is the top screenful", got.rect && got.rect.y === 0 && got.rect.h === 800, JSON.stringify(got));
+}
+{
+    const { got } = runTarget(
+        { rect: { left: 10, top: 900, right: 130, bottom: 980, width: 120, height: 80 } },
+        false,
+    );
+    check("a target outside the viewport without scrolling is refused", typeof got.error === "string" && got.error.indexOf("outside the viewport") !== -1, JSON.stringify(got));
+}
+{
+    const { got } = runTarget(
+        { rect: { left: 10, top: 100, right: 130, bottom: 180, width: 120, height: 80 }, display: "none" },
+        false,
+    );
+    check("a target that is not rendered is refused", typeof got.error === "string" && got.error.indexOf("not rendered") !== -1, JSON.stringify(got));
+}
+{
+    const { got } = runTarget(
+        { rect: { left: 10, top: 100, right: 130, bottom: 180, width: 120, height: 80 },
+          hit: () => ({ localName: "aside", contains: () => false }) },
+        false,
+    );
+    check("a target covered at its centre is refused, not captured under its name", typeof got.error === "string" && got.error.indexOf("covered at its centre") !== -1, JSON.stringify(got));
+}
+{
+    const { got } = runTarget(
+        { rect: { left: 0, top: 100, right: 100, bottom: 200, width: 100, height: 100 },
+          // The left two columns of the 5x5 sample grid are covered; the centre is not.
+          hit: (px, py, el) => (px < 40 ? { localName: "aside", contains: () => false } : el) },
+        false,
+    );
+    check(
+        "a target partly covered is reported with the share of sampled points that hit it",
+        got.occluded === true && Math.abs(got.visible_fraction - 0.6) < 1e-9,
+        JSON.stringify(got),
+    );
+}
+{
+    const { got } = runTarget(
+        { rect: { left: 10, top: 100, right: 130, bottom: 180, width: 120, height: 80 }, pointerEvents: "none" },
+        false,
+    );
+    check("pointer-events: none makes occlusion unverifiable, and that is said as null, not faked", got.occluded === null && got.visible_fraction === null, JSON.stringify(got));
+}
+{
+    const { got } = runTarget(
+        { rect: { left: 10, top: 100, right: 130, bottom: 180, width: 120, height: 80 } },
+        false,
+        { index: 0, snapshot: "deadbeef" },
+    );
+    check("a ref from another outline is refused before anything is measured", typeof got.error === "string" && got.error.indexOf("not this document's current one") !== -1, JSON.stringify(got));
+}
+
+// ---- download targets: credentials are not an origin ---------------------------
+{
+    const got = resolve("https://user:secret@example.test/report.pdf");
+    check(
+        "a ref naming a url with embedded credentials is refused in the page",
+        typeof got.error === "string" && got.error.indexOf("username or password") !== -1,
+        JSON.stringify(got),
+    );
+}
+{
+    const got = resolve("//elsewhere.test/report.pdf");
+    check("a protocol-relative address to another host is refused", typeof got.error === "string" && got.error.indexOf("another origin") !== -1, JSON.stringify(got));
+}
+
+// ---- the inventory note tells the truth about windows --------------------------
+// The query has no windowId filter, so it already covers every window. The old note said a
+// popup that was not listed was `in another window`, which was false and sent a reader to
+// look for a window that was never the reason.
+check("the inventory queries every window", /browser\.tabs\.query\(\{\}\)/.test(SOURCE));
+check("the inventory note does not claim an absent popup is in another window", SOURCE.indexOf("not in this list is in another window") === -1);
+check("the inventory note names a hidden toolbar as the reason the click may not exist", /toolbar=no/.test(SOURCE));
+
 if (failures > 0) {
     console.log("\n" + failures + " check(s) failed");
     process.exit(1);
