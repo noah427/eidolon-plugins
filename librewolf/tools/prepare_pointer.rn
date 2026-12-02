@@ -1,0 +1,65 @@
+// `librewolf_prepare_pointer`: a ref's fresh pointer geometry for a real desktop
+// pointer. Read-only and non-activating; this is the handoff a click that left no
+// trace hands off to, instead of a second automatic activation.
+pub fn manifest() {
+    #{
+        name: "librewolf_prepare_pointer",
+        description: "Fresh, ref-bound pointer geometry for an element of an enabled LibreWolf tab, for a REAL pointer in the operator's desktop session. It reads nothing but geometry: it resolves the ref against the current librewolf_structure snapshot, re-reads the element's rect, the content viewport and the device pixel ratio now, and asks document.elementFromPoint what is actually at the element's centre. Nothing is clicked, focused, scrolled or changed, and — unlike librewolf_click — it never activates anything, not even once. ready is true only when a pointer at point would land on the element (hit self or descendant) and the control is not disabled; reason names off_screen, disabled, occluded, covered_by_ancestor or no_hit_target otherwise, and by names a covering element. point is in CONTENT VIEWPORT CSS PIXELS (layout px, unscaled), device_px is the same multiplied by viewport.dpr: neither is a screen or window coordinate, because a WebExtension cannot see where the content viewport sits inside the window (toolbar, tab strip and decorations are not exposed). Add the content viewport's screen origin in the desktop session before driving a real pointer; never treat point as a screen coordinate. Refused when the ref belongs to another document or an earlier outline. The tab must already be enabled by a person's click on the extension's toolbar button.",
+        approval: "read_only",
+        input_schema: #{
+            "type": "object",
+            "properties": #{
+                "tab_id": #{
+                    "type": "integer",
+                    "description": "The id of an enabled tab, from librewolf_tabs or librewolf_status.",
+                },
+                "ref": #{
+                    "type": "string",
+                    "description": "A ref like e12-ab12cd34 from librewolf_structure for this tab, taken against its current document. Its tail names the snapshot it came from; an earlier outline or another document is refused.",
+                },
+            },
+            "required": ["tab_id", "ref"],
+        },
+    }
+}
+
+pub async fn call(input) {
+    call_service("prepare_pointer", input).await
+}
+// Everything below is the same in every librewolf_*.rn: upstream eidolon
+// compiles each tool file on its own, and a tool file is meant to be handed
+// over whole.
+
+// The bridge host (../service). LibreWolf starts it, not eidolon: the browser
+// runs it as its native messaging host, so there is no `eidolon plugins service
+// start librewolf` to name. Change the port here and the host's
+// EIDOLON_LIBREWOLF_PORT together.
+fn service() {
+    #{
+        name: "librewolf",
+        base_url: "http://127.0.0.1:8091",
+        token_file: "~/.config/eidolon/librewolf.token",
+        auth: #{ header: "Authorization", prefix: "Bearer " },
+        timeout_s: 180,
+    }
+}
+
+// POST {method, args} to /call; the answer is {ok, result} or {ok: false, error}.
+async fn call_service(method, args) {
+    let body = json::to_string(#{ "method": method, "args": args })?;
+    // A dial that fails means the browser is not running with the extension, or
+    // no profile has it loaded. There is no command that fixes that, so the
+    // answer names the one act that does instead of leaving a refusal to be read.
+    let sent = match eidolon::api_request(service(), "POST", "/call", Some(body)).await {
+        Ok(r) => r,
+        Err(e) => {
+            return Err(`the LibreWolf bridge is not answering on 127.0.0.1:8091 — LibreWolf must be running with the librewolf bridge extension connected, because the browser starts this host and eidolon cannot; see the plugin's README (Prerequisites). The dial failed with: ${e}`);
+        }
+    };
+    let reply = json::from_string(sent)?;
+    if reply.status != 200 {
+        return Err(`librewolf bridge answered ${reply.status}: ${reply.body}`);
+    }
+    let out = json::from_string(reply.body)?;
+    if out.ok { Ok(out.result) } else { Err(out.error) }
+}

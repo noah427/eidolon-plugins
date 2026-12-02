@@ -64,11 +64,12 @@ const EXPECTED_ADDON: &str = "librewolf-bridge@eidolon.local";
 /// the host manifest file in the browser's `native-messaging-hosts` directory.
 const HOST_NAME: &str = "eidolon_librewolf";
 
-const METHODS: [&str; 18] = [
+const METHODS: [&str; 19] = [
     "status",
     "tabs",
     "read",
     "structure",
+    "prepare_pointer",
     "field_value",
     "click",
     "type",
@@ -227,6 +228,7 @@ async fn call(
         "tabs" => app.bridge.tabs().await,
         "read" => app.bridge.read(&args).await,
         "structure" => app.bridge.structure(&args).await,
+        "prepare_pointer" => app.bridge.prepare_pointer(&args).await,
         "field_value" => app.bridge.field_value(&args).await,
         "click" => app.bridge.click(&args).await,
         "type" => app.bridge.type_text(&args).await,

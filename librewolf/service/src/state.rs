@@ -877,8 +877,50 @@ impl Bridge {
             "url": out.get("url").cloned().unwrap_or(Value::Null),
             "title": out.get("title").cloned().unwrap_or(Value::Null),
             "nodes": nodes,
+            // The space the nodes' rects are in: layout pixels of the viewport, unscaled,
+            // with the device pixel ratio a capture of the tab has to be multiplied by.
+            "viewport": out.get("viewport").cloned().unwrap_or(Value::Null),
             "truncated": out.get("truncated").and_then(Value::as_bool).unwrap_or(false),
-            "note": "derived from the DOM (tags and role attributes), not an accessibility tree",
+            "note": "derived from the DOM (tags, role attributes and what a control does), not an accessibility tree; rects are viewport layout pixels, hit is what a pointer at a node's centre would land on, and only a node marked actionable is one an activation can reach",
+            "untrusted": true,
+        }))
+    }
+
+    /// A ref's **fresh** pointer geometry: where a real desktop pointer would have to
+    /// be driven for a person to hit the element. Read-only — it resolves the ref against
+    /// the current snapshot, re-reads the element's rect and the viewport, and asks the
+    /// page's own `elementFromPoint` what is there. It dispatches nothing, focuses
+    /// nothing and scrolls nothing, and the extension will not click a second time on
+    /// its own. The point is in content viewport CSS pixels and is *not* a screen
+    /// coordinate: the host says so rather than inventing one.
+    pub async fn prepare_pointer(&self, args: &Value) -> Result<Value, String> {
+        let out = self
+            .bounded_command(
+                "prepare_pointer",
+                json!({
+                    "tab_id": args.get("tab_id").cloned().unwrap_or(Value::Null),
+                    "ref": args.get("ref").cloned().unwrap_or(Value::Null),
+                }),
+            )
+            .await?;
+        Ok(json!({
+            "tab_id": args.get("tab_id").cloned().unwrap_or(Value::Null),
+            "ref": out.get("ref").cloned().unwrap_or(Value::Null),
+            "url": out.get("url").cloned().unwrap_or(Value::Null),
+            "tag": out.get("tag").cloned().unwrap_or(Value::Null),
+            "rect": out.get("rect").cloned().unwrap_or(Value::Null),
+            "point": out.get("point").cloned().unwrap_or(Value::Null),
+            "in_viewport": out.get("in_viewport").cloned().unwrap_or(Value::Bool(false)),
+            "hit": out.get("hit").cloned().unwrap_or(Value::Null),
+            "occluded": out.get("occluded").cloned().unwrap_or(Value::Bool(false)),
+            "ready": out.get("ready").cloned().unwrap_or(Value::Bool(false)),
+            "reason": out.get("reason").cloned().unwrap_or(Value::Null),
+            "viewport": out.get("viewport").cloned().unwrap_or(Value::Null),
+            "coordinate_space": "viewport_css_px",
+            "device_px": out.get("device_px").cloned().unwrap_or(Value::Null),
+            "handoff": out.get("handoff").cloned().unwrap_or(Value::Null),
+            "dispatched": false,
+            "note": "fresh ref-bound geometry for a real pointer: the point is in content viewport CSS pixels, not screen pixels (add the content origin in the desktop session); nothing was activated, focused, scrolled or changed, and this bridge never clicks a second time on its own",
             "untrusted": true,
         }))
     }
