@@ -5,13 +5,21 @@
 //
 // What this half owns, and what it deliberately does not:
 //
-//   * The toolbar click is the *only* way a tab is ever enabled. No message,
-//     command or API can enable one, and no path here enables one on its own.
-//     The click is also the only place a site permission is asked for, so the
-//     ask happens inside the person's gesture and names the narrowest origin
-//     the clicked tab needs. Clicking again revokes. Each tab is enabled
-//     independently and a browser restart enables nothing: this page's state is
-//     memory, and a memory dies with its browser.
+//   * The toolbar click is the *only* way a tab is ever enabled on its own. No
+//     message, command or API can enable one, and no path here enables one on its
+//     own. The click is also the only place a tab's *own* site permission is
+//     asked for, so the ask happens inside the person's gesture and names the
+//     narrowest origin the clicked tab needs. Clicking again revokes. Each tab is
+//     enabled independently and a browser restart enables nothing: this page's
+//     state is memory, and a memory dies with its browser.
+//   * A second, explicit gesture — a click on the page action shown on an enabled
+//     tab — opts that tab into following the tabs it opens (see "sharing" below).
+//     A descendant is attached only when its exact origin was approved for that
+//     tree: the root's own origin at opt-in, and any other origin only after the
+//     person clicks the page action on the waiting tab and grants Firefox's site
+//     permission for *that* host. A distinct subdomain is a distinct origin and
+//     gets its own prompt. A waiting tab is not read, probed or injected.
+//     Stopping sharing revokes the whole tree, and so does revoking any tab in it.
 //   * The inventory (`op: "tabs"`) lists every tab with its title, url and
 //     whether it is enabled. It is metadata and nothing else: the op never
 //     injects into any tab and never enables one.
@@ -64,6 +72,30 @@ let reconnectDelayMs = 2000;
 /// `nonce`/`time_origin` are then only what the last one had.
 const enabled = new Map();
 const observerEpochs = new Map();
+
+/// tab_id -> {root, origins:Set<string>, patterns:Set<string>, since_ms}. A tab
+/// whose operator opted in, with the page action, to following the tabs it
+/// opens. `origins` are exact scheme/host/port strings approved for *this* tree;
+/// nothing else is ever attached without a fresh click on the page action of the
+/// tab that is waiting. The whole record dies when sharing stops.
+const sharing = new Map();
+
+/// tab_id -> {tab_id, root, opener, url, origin, pattern, title, refused_at_ms,
+/// needs_permission}. A descendant of a sharing root whose origin the operator
+/// has not approved for this flow. It is not enabled, not read, not probed and
+/// not injected: it is a title and an id, and the page action on it is the
+/// prompt. See `considerDerived`.
+const awaiting = new Map();
+
+// Per-tab chains for deciding what a tab that is not enabled means for a sharing
+// tree. A new tab produces `onCreated` and several `onUpdated` events, and two
+// decisions about the same tab must not interleave their probes.
+const derivedChains = new Map();
+
+/// Tabs the browser says were opened from another tab. They are the only tabs a
+/// navigation event can turn into a descendant; keeping this small set is what
+/// lets `onUpdated` avoid a `tabs.get` for every unrelated tab in the browser.
+const derivedCandidates = new Set();
 /// Monotonic; every enablement, every re-identification of a tab's document and
 /// every step into "loading, not identified yet" takes the next value. A request
 /// that names an older one is refused, which is how a same-origin navigation
@@ -158,9 +190,17 @@ function connect() {
         // with them: nothing here is worth holding open for a host that is not
         // there.
         const was = list();
+        const trees = Array.from(sharing.values());
+        const waiting = Array.from(awaiting.keys());
+        sharing.clear();
+        awaiting.clear();
+        derivedChains.clear();
+        derivedCandidates.clear();
         enabled.clear();
         cancelPendingClick(null, "the native host is gone");
-        for (const entry of was) { stopObserver(entry); releaseOrigin(entry.pattern); }
+        for (const entry of was) { stopObserver(entry); releaseOrigin(entry.pattern); hideAction(entry.tab_id); }
+        for (const tree of trees) for (const pattern of tree.patterns) releaseOrigin(pattern);
+        for (const tabId of waiting) hideAction(tabId);
         scheduleReconnect();
     });
     // The host serves one add-on and checks this id as well as the one the
@@ -225,6 +265,10 @@ async function holdsOrigin(pattern) {
 function releaseOrigin(pattern) {
     if (!pattern) return;
     for (const entry of enabled.values()) if (entry.pattern === pattern) return;
+    // A sharing tree holds the site permission for every origin it has approved,
+    // so a descendant opened later on that origin attaches without asking again.
+    // Stopping the tree drops the approval and this releases the permission.
+    for (const tree of sharing.values()) if (tree.patterns.has(pattern)) return;
     try {
         Promise.resolve(browser.permissions.remove({ origins: [pattern] })).catch((e) =>
             log("could not release", pattern, ":", e && e.message),
@@ -234,7 +278,482 @@ function releaseOrigin(pattern) {
     }
 }
 
-// ---- the click is the enablement -------------------------------------------
+// ---- the page action: sharing, and the prompt for an unapproved origin -----
+
+/// Best-effort page action calls. A browser without the API (the test stubs, an
+/// older engine) makes these no-ops rather than load-time failures; the sharing
+/// record itself does not depend on the icon being drawn.
+function pageAction(method, args) {
+    try {
+        const api = browser.pageAction;
+        if (!api || typeof api[method] !== "function") return;
+        Promise.resolve(api[method](args)).catch((e) =>
+            log("page action", method, "failed:", e && e.message),
+        );
+    } catch (e) {
+        log("page action", method, "failed:", e && e.message);
+    }
+}
+
+function hideAction(tabId) {
+    pageAction("hide", tabId);
+}
+
+/// The page action on an enabled tab that is not sharing: click to opt in.
+function showOptIn(tabId) {
+    pageAction("show", tabId);
+    pageAction("setTitle", {
+        tabId: tabId,
+        title: "eidolon: share the tabs this tab opens (click to opt in)",
+    });
+}
+
+/// The page action on a sharing root: click to stop and revoke the tree.
+function showStop(tabId) {
+    pageAction("show", tabId);
+    pageAction("setTitle", {
+        tabId: tabId,
+        title: "eidolon: following the tabs this tab opens; click to stop and revoke them",
+    });
+}
+
+/// The page action on a waiting descendant. Clicking it is the user gesture that
+/// lets Firefox ask for exactly this origin's site permission. The title names
+/// the origin and the shared tab, so a distinct subdomain cannot be mistaken for
+/// one already approved.
+function showApprove(pending) {
+    const title = pending.retry
+        ? "eidolon: " +
+          pending.origin +
+          " could not be confirmed for shared tab " +
+          pending.root +
+          " — click to try again"
+        : "eidolon: " +
+          pending.origin +
+          " is not approved for shared tab " +
+          pending.root +
+          " — " +
+          (pending.refused_at_ms
+              ? "the ask was declined; click to ask again"
+              : pending.needs_permission
+                ? "Firefox no longer holds this site's permission; click to ask again"
+                : "click to approve this site for the shared tab");
+    pageAction("show", pending.tab_id);
+    pageAction("setTitle", { tabId: pending.tab_id, title: title });
+}
+
+// ---- what a tab that is not enabled means for a sharing tree ---------------
+
+/// Whether `entry` is attached to the tree rooted at `rootId`. The root is a
+/// member of its own tree; a descendant carries the root id.
+function inTree(entry, rootId) {
+    if (!entry) return false;
+    if (entry.tab_id === rootId) return entry.share_root === true;
+    return entry.shared_root === rootId;
+}
+
+/// Whether `entry` was attached under `ancestorId` (the opener chain, bounded
+/// against a malformed record).
+function isUnder(entry, ancestorId) {
+    let cur = entry.shared_from;
+    for (let guard = 0; cur !== null && cur !== undefined && guard < 256; guard += 1) {
+        if (cur === ancestorId) return true;
+        const parent = enabled.get(cur);
+        if (!parent) return false;
+        cur = parent.shared_from;
+    }
+    return false;
+}
+
+function dropAwaiting(tabId) {
+    if (!awaiting.has(tabId)) return false;
+    awaiting.delete(tabId);
+    hideAction(tabId);
+    return true;
+}
+
+/// Start following the tabs `rootId` opens. This runs *only* from a click on the
+/// page action (a user gesture) on a tab the toolbar click enabled, and it
+/// approves the shared tab's own exact origin for its children — the site the
+/// person is looking at and just clicked. Every other origin is a prompt.
+function startSharing(rootId, entry) {
+    if (sharing.has(rootId)) return false;
+    if (!entry || entry.share_root === true || entry.shared_root != null) return false;
+    const tree = {
+        root: rootId,
+        origins: new Set([entry.origin]),
+        patterns: new Set([entry.pattern]),
+        since_ms: Date.now(),
+    };
+    sharing.set(rootId, tree);
+    entry.share_root = true;
+    showStop(rootId);
+    log("tab", rootId, "now shares the tabs it opens; approved origins:", entry.origin);
+    announce(null);
+    // A page may already have opened children before the person opted in. They
+    // are descendants by the browser's own opener record, and each is attached
+    // only if its exact origin is approved; the rest become prompts.
+    scanDerived(tree);
+    return true;
+}
+
+/// Stop sharing a tree: its approvals are forgotten, every descendant is
+/// revoked, every waiting tab stops waiting, and the site permissions the tree
+/// held are released unless an enabled tab still needs one.
+function stopSharing(rootId, reason) {
+    const tree = sharing.get(rootId);
+    if (!tree) return false;
+    sharing.delete(rootId);
+    const attached = list().filter((e) => e.shared_root === rootId);
+    for (const e of attached) {
+        revoke(e.tab_id, "the shared tab it was opened from stopped sharing (" + reason + ")", e.url);
+    }
+    for (const [tabId, p] of Array.from(awaiting.entries())) {
+        if (p.root === rootId) {
+            awaiting.delete(tabId);
+            hideAction(tabId);
+        }
+    }
+    const rootEntry = enabled.get(rootId);
+    if (rootEntry) {
+        rootEntry.share_root = false;
+        showOptIn(rootId);
+    }
+    for (const pattern of tree.patterns) releaseOrigin(pattern);
+    log("tab", rootId, "stopped sharing:", reason);
+    announce(null);
+    return true;
+}
+
+/// Revoke every attached descendant of `tabId`, and every wait that hung off it.
+function revokeDescendants(tabId, rootId, reason) {
+    for (const e of list()) {
+        if (e.shared_root === rootId && e.tab_id !== tabId && isUnder(e, tabId)) {
+            revoke(e.tab_id, reason, e.url);
+        }
+    }
+    for (const [id, p] of Array.from(awaiting.entries())) {
+        if (p.root === rootId && (p.opener === tabId || isUnder({ shared_from: p.opener }, tabId))) {
+            awaiting.delete(id);
+            hideAction(id);
+        }
+    }
+}
+
+/// Decide what a tab that is not enabled means for a sharing tree: a descendant
+/// whose exact origin is approved is attached, a descendant on any other origin
+/// becomes a prompt, and anything else is left alone. It never reads or injects
+/// into a tab that is not already approved and about to be attached.
+async function considerDerived(tabId) {
+    if (enabled.has(tabId)) {
+        derivedCandidates.delete(tabId);
+        dropAwaiting(tabId);
+        return;
+    }
+    let tab;
+    try {
+        tab = await browser.tabs.get(tabId);
+    } catch (e) {
+        derivedCandidates.delete(tabId);
+        dropAwaiting(tabId);
+        return;
+    }
+    if (!tab || typeof tab.id !== "number") return;
+    const openerId = typeof tab.openerTabId === "number" ? tab.openerTabId : null;
+    const opener = openerId === null ? null : enabled.get(openerId);
+    if (!opener || (opener.share_root !== true && opener.shared_root == null)) {
+        // No opener, or an opener that is not part of a sharing tree: provenance
+        // alone never makes a tab a descendant of a shared one.
+        derivedCandidates.delete(tabId);
+        dropAwaiting(tabId);
+        return;
+    }
+    const rootId = opener.share_root === true ? opener.tab_id : opener.shared_root;
+    const tree = sharing.get(rootId);
+    if (!tree) {
+        derivedCandidates.delete(tabId);
+        dropAwaiting(tabId);
+        return;
+    }
+    const url = typeof tab.url === "string" ? tab.url : "";
+    if (!isHttp(url)) {
+        // about:blank, a popup that has not navigated yet, a privileged page:
+        // there is no origin to approve. It is reconsidered when a URL arrives.
+        dropAwaiting(tabId);
+        return;
+    }
+    const origin = originOf(url);
+    const pattern = patternOf(url);
+    if (!origin || !pattern) {
+        derivedCandidates.delete(tabId);
+        dropAwaiting(tabId);
+        return;
+    }
+    if (tree.origins.has(origin) && (await holdsOrigin(pattern))) {
+        const attached = await attachDerived(tabId, tree, opener, url, origin, pattern);
+        if (attached) {
+            derivedCandidates.delete(tabId);
+            return;
+        }
+        // The document moved, or the opener left the tree, while this was being
+        // decided. The approval is not a reason to attach a document nobody
+        // confirmed: offer a retry on the page action, or let the event for a new
+        // address decide.
+        let now = null;
+        try {
+            now = await browser.tabs.get(tabId);
+        } catch (e) {
+            derivedCandidates.delete(tabId);
+            dropAwaiting(tabId);
+            return;
+        }
+        if (!now || !isHttp(now.url) || originOf(now.url) !== origin) {
+            scheduleDerived(tabId, "its address changed while it was being attached");
+            return;
+        }
+        const had = awaiting.get(tabId);
+        if (had && had.root === rootId && had.origin === origin) return;
+        const retry = {
+            tab_id: tabId,
+            root: rootId,
+            opener: opener.tab_id,
+            url: url,
+            origin: origin,
+            pattern: pattern,
+            title: tab.title || "",
+            refused_at_ms: null,
+            needs_permission: false,
+            retry: true,
+        };
+        awaiting.set(tabId, retry);
+        showApprove(retry);
+        announce(null);
+        return;
+    }
+    const had = awaiting.get(tabId);
+    if (
+        had &&
+        had.root === rootId &&
+        had.origin === origin &&
+        had.opener === opener.tab_id &&
+        had.url === url
+    ) {
+        return;
+    }
+    const pending = {
+        tab_id: tabId,
+        root: rootId,
+        opener: opener.tab_id,
+        url: url,
+        origin: origin,
+        pattern: pattern,
+        title: tab.title || "",
+        refused_at_ms: null,
+        needs_permission: tree.origins.has(origin) && !(await holdsOrigin(pattern)),
+        retry: false,
+    };
+    awaiting.set(tabId, pending);
+    showApprove(pending);
+    log("tab", tabId, "is a descendant of shared tab", rootId, "but", origin, "is not approved; it waits");
+    announce(null);
+}
+
+function scheduleDerived(tabId, why) {
+    const prev = derivedChains.get(tabId) || Promise.resolve();
+    const next = prev
+        .then(() => considerDerived(tabId, why))
+        .catch((e) => log("deciding tab", tabId, "failed:", e && e.message));
+    derivedChains.set(tabId, next);
+    next.then(() => {
+        if (derivedChains.get(tabId) === next) derivedChains.delete(tabId);
+    });
+}
+
+/// Look at every tab that a member of this tree opened and decide about it.
+function scanDerived(tree) {
+    let tabs;
+    try {
+        tabs = browser.tabs.query({});
+    } catch (e) {
+        return;
+    }
+    Promise.resolve(tabs)
+        .then((all) => {
+            if (sharing.get(tree.root) !== tree) return;
+            for (const t of all || []) {
+                if (!t || typeof t.id !== "number" || enabled.has(t.id)) continue;
+                const openerId = typeof t.openerTabId === "number" ? t.openerTabId : null;
+                if (openerId !== null && inTree(enabled.get(openerId), tree.root)) {
+                    scheduleDerived(t.id, "it is a descendant of shared tab " + tree.root);
+                }
+            }
+        })
+        .catch((e) => log("listing descendants failed:", e && e.message));
+}
+
+/// Attach one descendant: two reads of the same document identity, and only
+/// while the opener it names is still attached to the same tree. The entry is an
+/// ordinary enablement from here on — its own document, its own exact origin,
+/// the same navigation and revocation rules as a clicked tab.
+async function attachDerived(tabId, tree, opener, url, origin, pattern) {
+    if (sharing.get(tree.root) !== tree) return false;
+    const existing = enabled.get(tabId);
+    if (existing) return existing.shared_root === tree.root;
+    if (!opener || enabled.get(opener.tab_id) !== opener || !inTree(opener, tree.root)) return false;
+    let tab;
+    try {
+        tab = await browser.tabs.get(tabId);
+    } catch (e) {
+        return false;
+    }
+    if (!tab || tab.openerTabId !== opener.tab_id) return false;
+    if (!isHttp(tab.url) || originOf(tab.url) !== origin) return false;
+    if (!(await holdsOrigin(pattern))) return false;
+    const first = await probe(tabId);
+    if (!first || typeof first.href !== "string" || originOf(first.href) !== origin) return false;
+    const again = await probe(tabId);
+    if (
+        !again ||
+        again.href !== first.href ||
+        again.nonce !== first.nonce ||
+        again.time_origin !== first.time_origin ||
+        originOf(again.href) !== origin
+    ) {
+        return false;
+    }
+    if (sharing.get(tree.root) !== tree || enabled.has(tabId) || enabled.get(opener.tab_id) !== opener) {
+        return false;
+    }
+    generation += 1;
+    enabled.set(tabId, {
+        tab_id: tabId,
+        url: again.href || url,
+        title: tab.title || "",
+        origin: origin,
+        pattern: pattern,
+        generation: generation,
+        nonce: again.nonce,
+        time_origin: again.time_origin,
+        confirmed: true,
+        enabled_at_ms: Date.now(),
+        opener_tab_id: opener.tab_id,
+        share_root: false,
+        shared_from: opener.tab_id,
+        shared_root: tree.root,
+    });
+    awaiting.delete(tabId);
+    hideAction(tabId);
+    log("attached tab", tabId, "to shared tab", tree.root, "through", opener.tab_id, "on approved", origin);
+    announce(null);
+    // This tab may already have opened children of its own before it was attached.
+    scanDerived(tree);
+    return true;
+}
+
+/// The page action was clicked on a waiting tab. `permissions.request` is called
+/// *synchronously* here, while the click is still the user's gesture: MDN's "User
+/// actions" lists a page action click as one, and says a handler that awaits a
+/// promise first loses that status. A site prompt that appears later is not the
+/// person's act. The origin asked for is exactly the one the page action named —
+/// a subdomain gets its own prompt.
+function approveWaiting(tabId, pending) {
+    const tree = sharing.get(pending.root);
+    if (!tree) {
+        dropAwaiting(tabId);
+        return;
+    }
+    if (pending.tab_id !== tabId || awaiting.get(tabId) !== pending) {
+        return;
+    }
+    let asked;
+    try {
+        asked = browser.permissions.request({ origins: [pending.pattern] });
+    } catch (e) {
+        log("the approval ask failed:", e && e.message);
+        asked = Promise.resolve(false);
+    }
+    Promise.resolve(asked)
+        .then((granted) => finishApproval(tabId, pending, granted))
+        .catch((e) => log("the approval ask failed:", e && e.message));
+}
+
+async function finishApproval(tabId, pending, granted) {
+    const tree = sharing.get(pending.root);
+    if (!tree) {
+        // Sharing stopped while the prompt was up. The permission was asked for
+        // by this click but nothing is waiting for it now.
+        if (granted) releaseOrigin(pending.pattern);
+        return;
+    }
+    if (!granted) {
+        if (awaiting.get(tabId) === pending) {
+            pending.refused_at_ms = Date.now();
+            showApprove(pending);
+            announce(null);
+        }
+        return;
+    }
+    // The person approved an origin, not whatever the tab happens to be showing
+    // by the time the prompt closes.
+    let tab = null;
+    try {
+        tab = await browser.tabs.get(tabId);
+    } catch (e) {
+        dropAwaiting(tabId);
+        return;
+    }
+    if (!tab || !isHttp(tab.url) || originOf(tab.url) !== pending.origin) {
+        // The tab moved while the prompt was up. The grant is for the origin the
+        // click named; whether it is still needed is decided against the tab's
+        // current address on its next event.
+        scheduleDerived(tabId, "its address changed while an approval was being granted");
+        return;
+    }
+    if (awaiting.get(tabId) !== pending || sharing.get(pending.root) !== tree) return;
+    tree.origins.add(pending.origin);
+    tree.patterns.add(pending.pattern);
+    awaiting.delete(tabId);
+    const opener = enabled.get(pending.opener);
+    if (!opener || !inTree(opener, tree.root)) {
+        dropAwaiting(tabId);
+        return;
+    }
+    const attached = await attachDerived(tabId, tree, opener, pending.url, pending.origin, pending.pattern);
+    if (!attached && awaiting.get(tabId) !== pending) {
+        // The approval stays with the tree; the tab is reconsidered and, if it is
+        // still a descendant on this origin, it will attach on the next event or
+        // be offered the prompt again.
+        scheduleDerived(tabId, "it was approved but could not be attached in this pass");
+    }
+    // Other tabs of the same tree waiting on the same exact origin are covered by
+    // this approval too. They were each clicked into waiting by this person's act;
+    // the approval is of the origin, and it is exact.
+    for (const [id, p] of Array.from(awaiting.entries())) {
+        if (id !== tabId && p.root === tree.root && p.origin === pending.origin) {
+            scheduleDerived(id, "its origin was just approved for this tree");
+        }
+    }
+}
+
+if (browser.pageAction && browser.pageAction.onClicked && browser.pageAction.onClicked.addListener) {
+    browser.pageAction.onClicked.addListener((tab) => {
+        if (!tab || typeof tab.id !== "number") return;
+        const pending = awaiting.get(tab.id);
+        if (pending) {
+            approveWaiting(tab.id, pending);
+            return;
+        }
+        const entry = enabled.get(tab.id);
+        if (!entry) return;
+        if (sharing.has(tab.id)) {
+            stopSharing(tab.id, "the page action was clicked again on the shared tab");
+            return;
+        }
+        if (entry.shared_root != null) return; // an attached descendant has no control here
+        startSharing(tab.id, entry);
+    });
+}
+
 
 browser.browserAction.onClicked.addListener(async (tab) => {
     if (!tab || typeof tab.id !== "number") return;
@@ -352,8 +871,23 @@ browser.browserAction.onClicked.addListener(async (tab) => {
         // which tab opened it, and the host says so in the tab's record. Nothing here
         // enables the opener, or the opener's origin, and no permission is inherited.
         opener_tab_id: typeof tab.openerTabId === "number" && tab.openerTabId !== id ? tab.openerTabId : null,
+        // False until a click on this tab's page action opts it into following the
+        // tabs it opens. A descendant carries the root it was attached under.
+        share_root: false,
+        shared_from: null,
+        shared_root: null,
     });
     log("enabled tab", id, "on", origin, "as generation", generation);
+    // A tab that was waiting for an approval and is now enabled by its own
+    // toolbar click is an independent enablement, not a member of the tree: the
+    // wait is over and nothing about the tree attaches it.
+    if (awaiting.has(id)) {
+        awaiting.delete(id);
+        announce(null);
+    }
+    // The page action is the second, equally explicit gesture: click it to share
+    // the tabs this one opens, or (on a waiting descendant) to approve its site.
+    showOptIn(id);
     connect();
     announce(null);
 });
@@ -365,7 +899,19 @@ function revoke(tabId, reason, url) {
     const was = enabled.get(tabId) || null;
     const hadClick = cancelPendingClick(tabId, reason);
     if (!was && !hadClick) return false;
-    if (was) { enabled.delete(tabId); stopObserver(was); }
+    // A shared tree ends with any of its members. The root takes the whole tree;
+    // a descendant takes its own subtree, because the opener chain that made
+    // those tabs descendants passes through the tab that just ended.
+    if (was && was.share_root === true) {
+        stopSharing(tabId, reason);
+    } else if (was && was.shared_root != null) {
+        revokeDescendants(
+            tabId,
+            was.shared_root,
+            "the shared tab it was opened from ended (" + reason + ")",
+        );
+    }
+    if (was) { enabled.delete(tabId); stopObserver(was); hideAction(tabId); }
     const why = reason + (url && url !== (was && was.url) ? ": " + url : "");
     if (was) log("ending tab", tabId, ":", why);
     announce({ tab_id: tabId, reason: why, url: url || (was && was.url) || null });
@@ -411,6 +957,23 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo) => {
     if (starting || changeInfo.status === "complete") {
         if (enabled.has(tabId)) scheduleRefresh(tabId, "its document changed");
     }
+    if (
+        !enabled.has(tabId) &&
+        (awaiting.has(tabId) || derivedCandidates.has(tabId)) &&
+        (starting || changeInfo.status === "complete")
+    ) {
+        scheduleDerived(tabId, "its address changed");
+    }
+});
+
+// A tab the browser says was opened from another tab is the only kind that can
+// become a descendant of a shared tab. It is recorded here and decided in
+// `considerDerived`: nothing is attached until its exact origin is approved for
+// that tree, and a tab with no opener is never a descendant.
+browser.tabs.onCreated.addListener((tab) => {
+    if (!tab || typeof tab.id !== "number") return;
+    if (typeof tab.openerTabId === "number") derivedCandidates.add(tab.id);
+    scheduleDerived(tab.id, "a tab was created");
 });
 
 // The commit is the one navigation signal a page cannot race: it is dispatched when
@@ -461,6 +1024,12 @@ function latchCommit(tabId, url) {
 
 browser.tabs.onRemoved.addListener((tabId) => {
     cancelPendingClick(tabId, "the tab was closed");
+    derivedCandidates.delete(tabId);
+    derivedChains.delete(tabId);
+    if (awaiting.has(tabId)) {
+        awaiting.delete(tabId);
+        announce(null);
+    }
     if (enabled.has(tabId)) revoke(tabId, "the tab was closed", null);
 });
 
@@ -657,20 +1226,37 @@ async function runTabs(id) {
         .filter((t) => t && typeof t.id === "number")
         .map((t) => {
             const from = typeof t.openerTabId === "number" ? t.openerTabId : null;
+            const entry = enabled.get(t.id) || null;
+            const waiting = awaiting.get(t.id) || null;
             return {
                 tab_id: t.id,
                 title: t.title || "",
-                enabled: enabled.has(t.id),
+                enabled: entry !== null,
                 // Where this tab came from, when the browser knows: a popup or a link that
                 // opened a new tab. It is reported and nothing else — it enables nothing and
                 // inherits nothing.
                 opened_from: from,
                 opened_from_enabled: from !== null && enabled.has(from),
+                // Sharing, when this tab is part of a tree the operator opted into:
+                // `sharing` marks the shared tab itself, `shared_from` and
+                // `shared_root` say how a descendant was attached. `awaiting_approval`
+                // is a descendant that is *not* enabled: its origin has not been
+                // approved for this flow, and the page action on that tab is the ask.
+                sharing: entry ? entry.share_root === true : false,
+                shared_from: entry && entry.shared_from !== undefined ? entry.shared_from : null,
+                shared_root: entry && entry.shared_root !== undefined ? entry.shared_root : null,
+                awaiting_approval: waiting
+                    ? {
+                          root: waiting.root,
+                          origin: waiting.origin,
+                          note: "not enabled and nothing read: " + waiting.origin + " is not approved for the sharing flow of tab " + waiting.root + ". Click the extension's page action on this tab to ask Firefox for exactly that site.",
+                      }
+                    : null,
             };
         });
     reply(id, null, true, {
         tabs: listed,
-        note: "an inventory of this browser's tabs — title and id, whether each one is enabled, and (opened_from) the tab a popup or a target=_blank link came from — and nothing more: listing a tab enables nothing, reads nothing, and grants nothing. A tab a page opened is its own tab: the opener's click, and the site permission that click asked for, do not extend to it. To enable it, click the extension's toolbar button on the popup itself, when that popup has a toolbar showing the button. This query already covers every window, so a popup that is absent from this list is not hidden in another one: it may have no toolbar (a window.open features string such as toolbar=no), it may be a private-window tab this extension is not allowed to see, or it may not exist any more.",
+        note: "an inventory of this browser's tabs — title and id, whether each one is enabled, and (opened_from) the tab a popup or a target=_blank link came from — and nothing more: listing a tab enables nothing, reads nothing, and grants nothing. A tab a page opened is its own tab: the opener's click, and the site permission that click asked for, do not extend to it. To enable it on its own, click the extension's toolbar button on the popup itself, when that popup has a toolbar showing the button. A shared tab (sharing: true) is one whose operator clicked its page action to follow the tabs it opens: a descendant is attached only when its exact origin was approved for that tree, and a descendant whose origin is not approved is listed with awaiting_approval — still not enabled, not read, not injected. This query already covers every window, so a popup that is absent from this list is not hidden in another one: it may have no toolbar (a window.open features string such as toolbar=no), it may be a private-window tab this extension is not allowed to see, or it may not exist any more.",
     });
 }
 

@@ -45,9 +45,12 @@ otherwise: Firefox's temporary `activeTab` grant dies with the next document, an
 control has to survive a same-origin navigation. So the click asks, **inside the
 person's gesture**, for the narrowest optional site permission the clicked tab
 needs (`https://example.test/*`), and the enablement is what this bridge keeps.
-A Firefox match pattern cannot carry a port (bug 1362809), so that permission is
-wider than the boundary the bridge enforces: the bridge's origin is scheme, host
-**and port**, and a tab that moves to another port of the same host has left it.
+The page action's click is the only other place a site permission is asked for:
+for the exact host of a tab waiting to join a sharing tree (see **Sharing the
+tabs a tab opens**). A Firefox match pattern cannot carry a port (bug 1362809),
+so that permission is wider than the boundary the bridge enforces: the bridge's
+origin is scheme, host **and port**, and a tab that moves to another port of the
+same host has left it.
 
 ## Prerequisites
 
@@ -236,12 +239,11 @@ extension only *checks* that it is held.
 ### Popups, new tabs, and what one click does not enable
 
 A page can open another tab or a popup — `window.open`, `target=_blank`, a link in a
-page. That tab is a **separate tab**, and none of what the click on the opener did
-extends to it:
+page. By default that tab is a **separate tab**, and none of what the click on the
+opener did extends to it:
 
-- the **enablement** is per tab. There is no path here that enables a tab without a
-  click on it, and no path that carries an enablement from an opener to a popup it
-  opened;
+- the **enablement** is per tab. No message, command or tool enables a tab, and a tab
+  is never enabled on the strength of its opener's click;
 - the **site permission** the opener's click asked for (`https://example.test/*`) is
   Firefox's per-origin permission, but this bridge's boundary is one record per tab.
   A popup on the same origin that nobody clicked is not in `librewolf_tabs` as
@@ -249,26 +251,80 @@ extends to it:
 - the **refs** of the opener's outline name elements of the opener's document, not the
   popup's. A ref taken before the popup opened is refused against the popup.
 
-**To enable a popup**, click the extension's toolbar button *on the popup itself*,
-**when the popup has a toolbar showing the button**. A popup window carries whatever
-chrome the `window.open` features asked for; `toolbar=no`, or a popup opened without a
-toolbar, leaves nowhere to click, and the bridge cannot enable that tab from here — it
-does not follow a popup, and it does not move one into a tab. `librewolf_tabs` already
-queries every window (`tabs.query({})` has no window filter), so a popup that is *not*
-in the list is not hidden in another window: it may have no toolbar, it may be a
-private-window tab this extension is not allowed to see, or it may be gone. In a hidden
-toolbar case, open the same address in an ordinary tab and click the button there.
-`librewolf_tabs` reports `opened_from` — the tab a popup or a `target=_blank` tab came
-from, as the browser reports it — and `opened_from_enabled`; both are provenance, so a
-reader can tell that the tab is the one the page just opened, and that it still needs
-its own click. The `librewolf_status` record of such a tab carries the same fact as
-`opened_from` and a
-note saying that provenance is not enablement.
+**To enable a popup on its own**, click the extension's toolbar button *on the popup
+itself*, **when the popup has a toolbar showing the button**. A popup window carries
+whatever chrome the `window.open` features asked for; `toolbar=no`, or a popup opened
+without a toolbar, leaves nowhere to click. `librewolf_tabs` already queries every
+window (`tabs.query({})` has no window filter), so a popup that is *not* in the list is
+not hidden in another window: it may have no toolbar, it may be a private-window tab
+this extension is not allowed to see, or it may be gone. In a hidden toolbar case, open
+the same address in an ordinary tab and click the button there. `librewolf_tabs`
+reports `opened_from` — the tab a popup or a `target=_blank` tab came from, as the
+browser reports it — and `opened_from_enabled`; both are provenance, so a reader can
+tell that the tab is the one the page just opened, and that it still needs its own
+click. The `librewolf_status` record of such a tab carries the same fact as
+`opened_from` and a note saying that provenance is not enablement.
 
-What the bridge does **not** do: follow a popup, enable it, or read it because its
-opener was enabled. Nor does it close a popup, or move one into a tab. A tab that a
-popup opens is invisible until it is clicked, except as a title and an id in
-`librewolf_tabs`.
+Unless the operator has opted into sharing (§ below), the bridge does **not** follow a
+popup, enable it, or read it because its opener was enabled. Nor does it close a popup,
+or move one into a tab.
+
+### Sharing the tabs a tab opens
+
+An enabled tab has a **page action** in the address bar. Clicking it is a second,
+explicit user gesture: it opts that tab into following the tabs it opens. Clicking it
+again stops sharing and revokes the whole tree. Nothing else — no tool call, no native
+message, no page script — can start or extend this.
+
+What an opt-in buys, and what it does not:
+
+- **The shared tab's own exact origin is approved at opt-in.** A child on that same
+  origin (scheme, host *and* port) is attached automatically. That is the site the
+  person was looking at when they clicked.
+- **Every other origin needs its own click.** A child on an unapproved origin is **not
+  enabled, not probed, not injected and not read**. It appears in `librewolf_tabs` with
+  `awaiting_approval: {root, origin}`, and its page action is the prompt: its title
+  names the waiting origin and the shared tab. Clicking it calls
+  `permissions.request()` synchronously in the click's gesture for exactly that
+  origin's host pattern; if Firefox grants it, the tab is confirmed with two document
+  reads and attached.
+- **A distinct subdomain is a distinct origin.** Approving `https://www.fau.edu/*` does
+  not approve `https://idp.fau.edu/*`, `https://login.fau.edu/*`, or even
+  `http://www.fau.edu/*`. Each has a separate prompt, and the bridge's own boundary
+  keeps the exact origin including the port even though Firefox's match pattern cannot
+  name one.
+- **An attached tab is an ordinary enablement from then on.** It has its own document
+  identity, its own exact origin and the same navigation rules: a same-origin
+  navigation keeps it, leaving its origin revokes it (`latchCommit`), and revoking it
+  revokes the tabs that were attached beneath it, because the opener chain that made
+  them descendants passes through it.
+- **Stopping sharing revokes the whole tree.** The shared tab stays enabled; every
+  descendant and every waiting tab is let go, the tree's approved origins are
+  forgotten, and the site permissions the tree held are released unless an enabled tab
+  still needs one. Disabling the shared tab with the toolbar button (or a cross-origin
+  navigation, or closing it) stops sharing the same way.
+- **Only the opener record makes a descendant.** A tab whose `openerTabId` is not an
+  attached member of the tree — a tab a person opened, a tab opened by an enabled but
+  unshared tab, a tab opened by a waiting (unapproved) tab — is not attached and does
+  not wait. Provenance alone is not a relationship.
+
+The state is visible where the other state is: `librewolf_tabs` reports `sharing`,
+`shared_from` and `shared_root` on an enabled tab, and
+`awaiting_approval: {root, origin}` on a waiting one; `librewolf_status` carries the
+same three sharing fields on each enabled record and a note that says which of the
+three cases it is.
+
+Limits, stated rather than hidden: the opt-in and the approval need the page action to
+be visible and clickable. A toolbarless popup may show no page action, and then its
+origin cannot be approved from that window; the same address in an ordinary tab can be
+approved there. MDN's **User actions** lists "clicking the extension's browser action
+or page action" as a user action that enables `permissions.request()`, and notes that
+awaiting a promise first loses that status — so the ask is made synchronously in the
+page action's click handler, before any `await`. This checkout has no live browser, so
+what is untested is the real prompt and its bookkeeping, not that API rule.
+`tests/librewolf/js/sharing.test.js` drives the sequence with a fake browser and
+asserts that no permission ask leaves a gesture.
+
 
 ### Downloads by ref, and a region of a capture
 
@@ -345,10 +401,12 @@ tab yet — and nothing the tools can say changes that.
 
 The action-outcome layer is driven against the shipped `background.js` with a fake
 `browser` and a fake DOM, so the code strings the extension injects are actually
-run — not a mock of the observation:
+run — not a mock of the observation. The same fake browser drives the sharing flow:
+the opt-in, a same-origin child, an unrelated tab, a distinct subdomain waiting for
+its own click, approval, a child leaving its origin, and revocation of the tree:
 
 ```bash
-bash tests/librewolf/js/run.sh      # 53 checks, no browser, no network
+bash tests/librewolf/js/run.sh      # 142 checks, no browser, no network
 ```
 
 The outline, geometry and pointer-handoff layer has its own fake-DOM harness. It

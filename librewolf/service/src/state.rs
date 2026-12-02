@@ -105,6 +105,15 @@ pub struct EnabledTab {
     /// click does not enable this tab, and its site permission is not inherited.
     /// `None` for a tab a person opened in the ordinary way.
     pub opener_tab_id: Option<i64>,
+    /// This tab is the root of a sharing tree: the operator clicked its page
+    /// action to follow the tabs it opens. The opt-in is a user gesture, and the
+    /// shared tab's own exact origin is the only origin it approves.
+    pub share_root: bool,
+    /// The tab that opened this one *within the same sharing tree*, when this tab
+    /// was attached as a descendant instead of enabled by its own toolbar click.
+    pub shared_from: Option<i64>,
+    /// The root of the sharing tree this tab belongs to, when it is a descendant.
+    pub shared_root: Option<i64>,
     pub enabled_at_ms: u64,
 }
 
@@ -121,8 +130,15 @@ impl EnabledTab {
             "nonce": self.nonce,
             "confirmed": self.confirmed,
             "opened_from": self.opener_tab_id,
+            "sharing": self.share_root,
+            "shared_from": self.shared_from,
+            "shared_root": self.shared_root,
             "enabled_at_ms": self.enabled_at_ms,
-            "note": if self.opener_tab_id.is_some() {
+            "note": if self.shared_root.is_some() {
+                "this tab was attached as a descendant of a shared tab after the operator approved its exact origin for that sharing flow. It is a separate enablement with its own document and exact origin; leaving that origin ends it, revoking it revokes the tabs attached beneath it, and stopping the share revokes the tree. The opt-in is the operator's act, not an assistant call"
+            } else if self.share_root {
+                "this tab is the root of a sharing tree: the operator clicked its page action to follow the tabs it opens. The opt-in approved this tab's own exact origin for its children; any other origin needs its own click on the waiting tab's page action"
+            } else if self.opener_tab_id.is_some() {
                 "this tab was opened from another tab (a popup or a target=_blank link). That is provenance, not enablement: the opener's click and its site permission do not extend to this tab, and each tab is enabled by its own click on the extension's button"
             } else {
                 ""
@@ -1544,6 +1560,18 @@ fn tab_from_json(v: &Value) -> EnabledTab {
             .get("opener_tab_id")
             .and_then(Value::as_i64)
             .filter(|id| *id >= 0),
+        // Sharing is an extension-side state; these fields are read so `status`
+        // can say why a descendant is enabled, and a missing or malformed one
+        // can only make it look less shared, never more.
+        share_root: v.get("share_root").and_then(Value::as_bool).unwrap_or(false),
+        shared_from: v
+            .get("shared_from")
+            .and_then(Value::as_i64)
+            .filter(|id| *id >= 0),
+        shared_root: v
+            .get("shared_root")
+            .and_then(Value::as_i64)
+            .filter(|id| *id >= 0),
         enabled_at_ms: v.get("enabled_at_ms").and_then(Value::as_u64).unwrap_or(0),
     }
 }
@@ -1813,8 +1841,42 @@ mod tests {
             nonce: format!("nonce-of-{tab_id}-{generation}"),
             confirmed: true,
             opener_tab_id: None,
+            share_root: false,
+            shared_from: None,
+            shared_root: None,
             enabled_at_ms: 1_700_000_000_000,
         }
+    }
+
+    #[test]
+    fn a_shared_descendant_is_reported_as_a_descendant_not_as_provenance_only() {
+        let v = json!({
+            "tab_id": 8, "url": "https://idp.fau.edu/login", "title": "Login",
+            "origin": "https://idp.fau.edu", "generation": 2, "time_origin": 200.0,
+            "nonce": "nonce-of-8", "confirmed": true, "opener_tab_id": 7,
+            "share_root": false, "shared_from": 7, "shared_root": 7, "enabled_at_ms": 3
+        });
+        let record = tab_from_json(&v).record();
+        assert_eq!(record["shared_from"], json!(7));
+        assert_eq!(record["shared_root"], json!(7));
+        assert_eq!(record["sharing"], json!(false));
+        let note = record["note"].as_str().unwrap_or("");
+        assert!(note.contains("descendant of a shared tab"), "{record}");
+        assert!(!note.contains("provenance, not enablement"), "{record}");
+    }
+
+    #[test]
+    fn a_sharing_root_is_reported_as_the_root() {
+        let v = json!({
+            "tab_id": 7, "url": "https://www.fau.edu/", "title": "FAU",
+            "origin": "https://www.fau.edu", "generation": 1, "time_origin": 100.0,
+            "nonce": "nonce-of-7", "confirmed": true, "opener_tab_id": null,
+            "share_root": true, "shared_from": null, "shared_root": null, "enabled_at_ms": 2
+        });
+        let record = tab_from_json(&v).record();
+        assert_eq!(record["sharing"], json!(true));
+        let note = record["note"].as_str().unwrap_or("");
+        assert!(note.contains("root of a sharing tree"), "{record}");
     }
 
     #[test]

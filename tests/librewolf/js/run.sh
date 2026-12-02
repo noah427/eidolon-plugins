@@ -6,3 +6,4 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 node tests/librewolf/js/outcome.test.js
+node tests/librewolf/js/sharing.test.js

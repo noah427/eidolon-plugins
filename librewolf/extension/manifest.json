@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "name": "eidolon librewolf bridge",
   "version": "0.4.0",
-  "description": "Let eidolon work with the tabs you enable with a click: an inventory of titles and ids, and read, act, navigate on the ones you enabled. Nothing is enabled without the click, and a cross-origin navigation ends it.",
+  "description": "Let eidolon work with the tabs you enable with a click: an inventory of titles and ids, and read, act, navigate on the ones you enabled. A tab you enabled can also, when you click its page action, follow the tabs it opens; each origin needs your own approval. Nothing is enabled without one of those clicks, and a cross-origin navigation ends it.",
   "browser_specific_settings": {
     "gecko": {
       "id": "librewolf-bridge@eidolon.local",
@@ -17,6 +17,10 @@
   },
   "browser_action": {
     "default_title": "Enable this tab for eidolon (click again to disable)",
+    "default_icon": "icon.svg"
+  },
+  "page_action": {
+    "default_title": "eidolon: share the tabs this tab opens",
     "default_icon": "icon.svg"
   },
   "icons": {
