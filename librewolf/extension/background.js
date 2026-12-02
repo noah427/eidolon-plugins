@@ -798,18 +798,22 @@ async function runClick(id, entry, args) {
     if (!got.ok) return reply(id, entry, false, null, got.error);
     if (got.page.error) return reply(id, entry, false, null, String(got.page.error));
     noteLiveUrl(entry, got.page.href);
-    reply(id, entry, true, {
+    const out = {
         tab_id: entry.tab_id,
         ref: String(args.ref),
-        // What the bridge did, and what it can witness. The dispatch is a fact; the
-        // page's response to it is not something this half can see, so a synthesized
-        // click that did nothing and one that worked read the same here. Confirm an
-        // effect with a fresh read or outline.
-        dispatched: true,
-        effect: "not_observed",
         url: got.page.href,
+        // What the bridge did and what it saw across the dispatch, in this document and
+        // this task only. `changed` is an observation of the named facts below;
+        // `unchanged` is "none of them differed yet", not "nothing happened"; and
+        // `unavailable` means nothing could be delivered. No answer here is a claim
+        // that the click succeeded — its response may arrive after this run.
+        dispatched: got.page.dispatched === true,
+        outcome: got.page.outcome,
+        observed: got.page.observed || { window: "same_task" },
         untrusted: true,
-    });
+    };
+    if (typeof got.page.reason === "string") out.reason = got.page.reason;
+    reply(id, entry, true, out);
 }
 
 async function runType(id, entry, args) {
@@ -948,17 +952,22 @@ async function runSubmit(id, entry, args) {
     if (!got.ok) return reply(id, entry, false, null, got.error);
     if (got.page.error) return reply(id, entry, false, null, String(got.page.error));
     noteLiveUrl(entry, got.page.href);
-    reply(id, entry, true, {
+    const out = {
         tab_id: entry.tab_id,
         ref: String(args.ref),
-        // What the bridge did, and what it can witness: requestSubmit was dispatched. The
-        // page's response to it — validation, the submit event, the navigation — is not
-        // something this half can see.
-        dispatched: true,
-        effect: "not_observed",
         url: got.page.href,
+        // `changed` includes a submit event that was delivered and not cancelled — the
+        // form's default action (a navigation or a request) is then the browser's next
+        // move, which this answer does not wait for or claim to have seen. A validation
+        // refusal is `unavailable`; a prevented default is `blocked`. The observed block
+        // carries the submit and invalid event counts and the same named facts as click.
+        dispatched: got.page.dispatched === true,
+        outcome: got.page.outcome,
+        observed: got.page.observed || { window: "same_task" },
         untrusted: true,
-    });
+    };
+    if (typeof got.page.reason === "string") out.reason = got.page.reason;
+    reply(id, entry, true, out);
 }
 
 /// A picture of the tab, taken the narrow way. `captureVisibleTab` captures the ACTIVE tab
@@ -1740,25 +1749,266 @@ function fieldValueCode(entry, ref) {
     );
 }
 
+// ---- what an action changed, as far as one document can see ----------------
+//
+// An action's answer is bounded by the dispatch. The page's own handlers run
+// synchronously inside `el.click()` / `requestSubmit()`, so this reads a small,
+// named set of facts immediately afterwards, in the same document, in the same
+// task. Nothing waits on the page and nothing polls it. That gives three honest
+// outcomes and one refusal:
+//
+//   * `changed`     — at least one observed fact differed at that instant.
+//   * `unchanged`   — none did. This is *not* "the action did nothing": a handler
+//                     may act later, or in a way none of these facts records.
+//   * `unavailable` — the action could not be delivered (a disabled control, a
+//                     form whose own validation refused it, no requestSubmit).
+//   * `blocked`     — a submit was delivered and a page handler cancelled its
+//                     default, so the form did not submit.
+//
+// A navigation that the action starts is not observed here at all: it is a
+// different document, the bridge ends the attachment on it, and a read of the
+// new document is a fresh act. Nothing here sees a form control's value.
+//
+// The facts are: the focused element (role and name), the target's own state
+// (connected, disabled, checked, selected, open, aria state), the open dialogs
+// (count and names), the document's url and title, and a bounded count of DOM
+// mutations. Names come from the same attributes and rendered text the outline
+// uses; a textarea's or select's rendered text is never one of them.
+const OBSERVED = `(function () {
+    const collapse = (s) => String(s === undefined || s === null ? "" : s)
+        .replace(/\\s+/g, " ").trim().slice(0, 120);
+    const attr = (el, name) => (el && el.getAttribute ? el.getAttribute(name) : null);
+    const roleOf = (el) => {
+        if (!el || !el.tagName) return null;
+        const tag = el.tagName.toLowerCase();
+        const role = attr(el, "role");
+        if (role) return collapse(role);
+        if (tag === "a") return el.hasAttribute && el.hasAttribute("href") ? "link" : null;
+        if (tag === "button") return "button";
+        if (tag === "input") return "input:" + (attr(el, "type") || "text");
+        if (tag === "select") return "select";
+        if (tag === "textarea") return "textarea";
+        if (tag === "form") return "form";
+        if (tag === "dialog") return "dialog";
+        if (tag === "nav") return "navigation";
+        if (tag === "main") return "main";
+        if (tag === "header") return "banner";
+        if (tag === "footer") return "contentinfo";
+        if (tag === "img") return "img";
+        if (/^h[1-6]$/.test(tag)) return tag;
+        return null;
+    };
+    const nameOf = (el) => {
+        if (!el || !el.tagName) return "";
+        const tag = (el.localName || "").toLowerCase();
+        let out = attr(el, "aria-label") || attr(el, "alt") || attr(el, "title")
+            || attr(el, "placeholder") || "";
+        if (!out && el.labels && el.labels.length) out = el.labels[0].innerText || "";
+        if (!out) out = attr(el, "name") || "";
+        // A dialog's name is its heading, not its body: the body is content, and this
+        // receipt carries names.
+        if (!out && tag === "dialog" && typeof el.querySelector === "function") {
+            const heading = el.querySelector("h1, h2, h3, h4, h5, h6, [role=heading]");
+            if (heading && heading.innerText) out = heading.innerText;
+        }
+        // Not for a textarea, a select or an option: their rendered text is the
+        // value a person typed or chose, however it is spelled. Nor for the body,
+        // whose rendered text is the page.
+        if (!out && tag !== "textarea" && tag !== "select" && tag !== "option"
+            && tag !== "body" && tag !== "html" && el.innerText) {
+            out = el.innerText;
+        }
+        return collapse(out);
+    };
+    const describe = (el) => {
+        if (!el || !el.tagName) return null;
+        return { role: roleOf(el), name: nameOf(el) };
+    };
+    const stateOf = (el) => {
+        if (!el || !el.tagName) return null;
+        const tag = (el.localName || "").toLowerCase();
+        let disabled = el.disabled === true;
+        if (el.matches) {
+            try {
+                disabled = el.matches(":disabled") === true;
+            } catch (e) {
+                // keep the own property's answer
+            }
+        }
+        const out = { tag: tag, connected: el.isConnected !== false, disabled: disabled };
+        if (tag === "input") {
+            const type = String(attr(el, "type") || "text").toLowerCase();
+            if (type === "checkbox" || type === "radio") out.checked = el.checked === true;
+        }
+        if (tag === "option") out.selected = el.selected === true;
+        if (tag === "select" && typeof el.selectedIndex === "number") out.selected_index = el.selectedIndex;
+        if (tag === "details" || tag === "dialog") out.open = el.open === true;
+        const aria = ["aria-pressed", "aria-expanded", "aria-selected", "aria-checked"];
+        for (let i = 0; i < aria.length; i++) {
+            const v = attr(el, aria[i]);
+            if (v !== null && v !== undefined) out[aria[i].slice(5)] = collapse(v);
+        }
+        return out;
+    };
+    const dialogs = () => {
+        const first = [];
+        let n = 0;
+        try {
+            const found = document.querySelectorAll
+                ? document.querySelectorAll("dialog[open], [role=dialog]")
+                : [];
+            n = found.length;
+            for (let i = 0; i < found.length && i < 5; i++) {
+                first.push(describe(found[i]) || { role: "dialog", name: "" });
+            }
+        } catch (e) {
+            return { count: 0, first: [], truncated: false, error: String(e) };
+        }
+        return { count: n, first: first, truncated: n > 5 };
+    };
+    const snapshot = () => ({
+        url: location.href,
+        title: document.title || "",
+        focus: describe(document.activeElement),
+        dialogs: dialogs(),
+    });
+    const delta = (before, after, stateBefore, stateAfter, mutations, submit) => {
+        const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+        const facets = {
+            focus: !same(before.focus, after.focus),
+            target: !same(stateBefore, stateAfter),
+            dialogs: !same(before.dialogs, after.dialogs),
+            document: before.url !== after.url || before.title !== after.title,
+            mutations: !!(mutations && mutations.changed === true),
+            submit: !!(submit && submit.event_fired === true && submit.default_prevented !== true),
+        };
+        return {
+            facets: facets,
+            changed: facets.focus || facets.target || facets.dialogs || facets.document
+                || facets.mutations || facets.submit,
+        };
+    };
+    return { describe: describe, stateOf: stateOf, snapshot: snapshot, delta: delta };
+})()`;
+
+// A bounded count of mutations, so "the page changed something" is an observation
+// rather than an inference. Sixty-four is a *reporting* cap, not a safety one: past
+// it the answer says `capped` and `changed`, and stops counting. The observer is
+// installed by the acting run and disconnected by the same run, before the answer
+// is returned; it is not a durable watch and nothing is left behind on the page.
+const MUTATION_WATCH = `(function () {
+    const CAP = 64;
+    const state = { available: typeof MutationObserver === "function", count: 0, capped: false, changed: false };
+    let observer = null;
+    if (state.available) {
+        try {
+            observer = new MutationObserver(function (records) {
+                for (let i = 0; i < records.length; i++) {
+                    if (state.count >= CAP) { state.capped = true; break; }
+                    state.count += 1;
+                }
+                state.changed = state.count > 0;
+            });
+            observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+        } catch (e) {
+            state.available = false;
+            observer = null;
+        }
+    }
+    state.stop = function () {
+        if (observer) {
+            try {
+                const pending = observer.takeRecords ? observer.takeRecords() : [];
+                for (let i = 0; i < pending.length; i++) {
+                    if (state.count >= CAP) { state.capped = true; break; }
+                    state.count += 1;
+                }
+                observer.disconnect();
+            } catch (e) {
+                // the count gathered so far stands
+            }
+            observer = null;
+        }
+        state.changed = state.count > 0;
+        return { available: state.available, count: state.count, capped: state.capped, changed: state.changed };
+    };
+    return state;
+})()`;
+
 // A click that the page's own event loop handles: `HTMLElement.click()` is a
 // synthesized, *untrusted* activation, not a person's mouse. It is enough for a
 // button, a link and a checkbox; a widget that insists on trusted pointer events
-// will not take it, and nothing here pretends otherwise. What comes back can only
-// attest to the *dispatch*: the bridge has no way to see the page's response to it,
-// so "nothing happened" and "it worked" are the same to this answer, which says so
-// rather than reporting the call as a verified effect.
+// will not take it, and nothing here pretends otherwise. The answer reports the
+// dispatch and the facts that changed across it — never that the click "worked".
 function clickCode(entry, ref) {
     const label = "e" + (ref.index + 1) + "-" + ref.snapshot;
     return actionCode(
         entry,
-        `${refLookup(ref.index, label, ref.snapshot)}        if (typeof el.scrollIntoView === "function") {
-            el.scrollIntoView({ block: "center", inline: "nearest" });
+        `${refLookup(ref.index, label, ref.snapshot)}        const observed = ${OBSERVED};
+        const stateBefore = observed.stateOf(el);
+        // A disabled control cannot be activated by a person either: the browser
+        // does not dispatch a click on it. Saying so is the difference between
+        // "unavailable" (nothing could be delivered) and "unchanged" (delivered,
+        // and none of the observed facts differed yet).
+        if (stateBefore && stateBefore.disabled) {
+            return Object.assign({}, identity, {
+                dispatched: false,
+                outcome: "unavailable",
+                reason: "disabled",
+                observed: {
+                    window: "same_task",
+                    target: { before: stateBefore, after: stateBefore, changed: false },
+                },
+            });
         }
         if (typeof el.click !== "function") {
-            return Object.assign({}, identity, { error: "element ${label} is not something this can click" });
+            return Object.assign({}, identity, {
+                dispatched: false,
+                outcome: "unavailable",
+                reason: "not_clickable",
+                observed: { window: "same_task" },
+            });
         }
+        if (typeof el.scrollIntoView === "function") {
+            try {
+                el.scrollIntoView({ block: "center", inline: "nearest" });
+            } catch (e) {
+                // a courtesy to a person watching, not the act
+            }
+        }
+        // The observation starts here: after the courtesy scroll, immediately before
+        // the activation, and it ends immediately after it.
+        const before = observed.snapshot();
+        const watcher = ${MUTATION_WATCH};
         el.click();
-        return Object.assign({}, identity, { dispatched: "${label}" });`,
+        const after = observed.snapshot();
+        const stateAfter = observed.stateOf(el);
+        const mutations = watcher.stop();
+        const delta = observed.delta(before, after, stateBefore, stateAfter, mutations, null);
+        return Object.assign({}, identity, {
+            dispatched: true,
+            outcome: delta.changed ? "changed" : "unchanged",
+            observed: {
+                window: "same_task",
+                focus: { before: before.focus, after: after.focus, changed: delta.facets.focus },
+                target: { before: stateBefore, after: stateAfter, changed: delta.facets.target },
+                dialogs: {
+                    before: before.dialogs,
+                    after: after.dialogs,
+                    appeared: after.dialogs.count > before.dialogs.count,
+                    changed: delta.facets.dialogs,
+                },
+                document: {
+                    url_before: before.url,
+                    url_after: after.url,
+                    title_before: before.title,
+                    title_after: after.title,
+                    changed: delta.facets.document,
+                },
+                mutations: mutations,
+                facets: delta.facets,
+            },
+        });`,
     );
 }
 
@@ -2016,9 +2266,13 @@ function setCheckedCode(entry, ref, checked) {
 
 // Submitting is its own act, not a click that might find a submit control: requestSubmit
 // runs the form's constraint validation and fires the submit event, where submit() would
-// bypass both. What comes back can only attest to the DISPATCH. Constraint validation
-// failing, and a submit handler calling preventDefault, both leave this answer unchanged —
-// whether the form actually submitted is not something this half can see.
+// bypass both. The answer is observed across the dispatch, with one-shot listeners the
+// act itself removes: whether a submit event fired, whether a page handler cancelled its
+// default, and how many invalid events the form's own validation raised. A validation
+// refusal is `unavailable` (the submit was never delivered); a prevented default is
+// `blocked` (it was delivered and the page said no). Whether a form that did submit then
+// navigated is not observed — that is a different document, and the bridge ends the
+// attachment on it.
 function submitCode(entry, ref) {
     const label = "e" + (ref.index + 1) + "-" + ref.snapshot;
     return actionCode(
@@ -2028,10 +2282,91 @@ function submitCode(entry, ref) {
             return Object.assign({}, identity, { error: "element ${label} is a " + tag + ", and submit only submits a <form>" });
         }
         if (typeof el.requestSubmit !== "function") {
-            return Object.assign({}, identity, { error: "this form has no requestSubmit, so nothing was submitted" });
+            return Object.assign({}, identity, {
+                dispatched: false,
+                outcome: "unavailable",
+                reason: "no_request_submit",
+                observed: { window: "same_task" },
+            });
         }
-        el.requestSubmit();
-        return Object.assign({}, identity, { dispatched: true, effect: "not_observed" });
+        const observed = ${OBSERVED};
+        const before = observed.snapshot();
+        const stateBefore = observed.stateOf(el);
+        const watcher = ${MUTATION_WATCH};
+        let submitEvent = null;
+        let invalidEvents = 0;
+        const onSubmit = (ev) => { submitEvent = ev; };
+        const onInvalid = () => { invalidEvents += 1; };
+        if (typeof el.addEventListener === "function") {
+            el.addEventListener("submit", onSubmit, false);
+            // invalid does not bubble; a capturing listener on the form sees it.
+            el.addEventListener("invalid", onInvalid, true);
+        }
+        let threw = null;
+        try {
+            el.requestSubmit();
+        } catch (e) {
+            threw = String(e);
+        }
+        if (typeof el.removeEventListener === "function") {
+            el.removeEventListener("submit", onSubmit, false);
+            el.removeEventListener("invalid", onInvalid, true);
+        }
+        const after = observed.snapshot();
+        const stateAfter = observed.stateOf(el);
+        const mutations = watcher.stop();
+        const submit = {
+            event_fired: submitEvent !== null,
+            default_prevented: submitEvent ? submitEvent.defaultPrevented === true : null,
+            invalid_events: invalidEvents,
+            navigation_possible: submitEvent ? submitEvent.defaultPrevented !== true : false,
+        };
+        const delta = observed.delta(before, after, stateBefore, stateAfter, mutations, submit);
+        const out = Object.assign({}, identity, {
+            dispatched: threw === null && !(invalidEvents > 0 && submitEvent === null),
+            outcome: delta.changed ? "changed" : "unchanged",
+            observed: {
+                window: "same_task",
+                focus: { before: before.focus, after: after.focus, changed: delta.facets.focus },
+                target: { before: stateBefore, after: stateAfter, changed: delta.facets.target },
+                dialogs: {
+                    before: before.dialogs,
+                    after: after.dialogs,
+                    appeared: after.dialogs.count > before.dialogs.count,
+                    changed: delta.facets.dialogs,
+                },
+                document: {
+                    url_before: before.url,
+                    url_after: after.url,
+                    title_before: before.title,
+                    title_after: after.title,
+                    changed: delta.facets.document,
+                },
+                mutations: mutations,
+                submit: submit,
+                facets: delta.facets,
+            },
+        });
+        if (threw !== null) {
+            out.dispatched = false;
+            out.outcome = "unavailable";
+            out.reason = "request_submit_threw";
+        } else if (invalidEvents > 0 && submitEvent === null) {
+            // The form's own validation refused it: no submit event, no navigation.
+            out.dispatched = false;
+            out.outcome = "unavailable";
+            out.reason = "constraint_validation";
+        } else if (submitEvent && submitEvent.defaultPrevented === true && !delta.changed) {
+            // Delivered, and a page handler said no. If it also changed something,
+            // "changed" is the stronger, first observation; 'default_prevented' says
+            // the rest either way.
+            out.outcome = "blocked";
+            out.reason = "submit_handler_prevented";
+        } else if (!submitEvent) {
+            out.outcome = "unchanged";
+            out.reason = "no_submit_event";
+        }
+        return out;
 `,
     );
 }

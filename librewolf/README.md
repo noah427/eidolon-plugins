@@ -11,14 +11,14 @@ of our own, no JS injection, and no browsing on the assistant's behalf.
 | `librewolf_status` | the enabled tabs, the document each is showing, and why the last one ended |
 | `librewolf_read` | one enabled tab's visible text |
 | `librewolf_structure` | a DOM-derived outline of one enabled tab, with refs |
-| `librewolf_click` | click one element of an enabled tab, by ref |
+| `librewolf_click` | click one element of an enabled tab, by ref, and report what changed across the dispatch |
 | `librewolf_type` | set the text of one input or textarea of an enabled tab, by ref |
 | `librewolf_field_value` | the value of one form control — the only verb that returns a value |
 | `librewolf_select` | choose the option(s) of one `<select>`, by ref |
 | `librewolf_set_checked` | put one checkbox or radio into the state you want |
-| `librewolf_submit` | submit one `<form>` by its own `requestSubmit` |
 | `librewolf_screenshot` | a picture of one enabled tab's visible viewport, or one `region` of it |
 | `librewolf_download` | download one artifact the tab's own session can fetch, by url or by a `ref` |
+| `librewolf_submit` | submit one `<form>` by its own `requestSubmit`, and report validation, the submit event and what changed |
 | `librewolf_events` | sample a declared browser event, or read its bounded delta |
 | `librewolf_watch` | install one DOM-presence observer on an enabled tab, and return its filter and cursor |
 | `librewolf_scroll` | scroll an enabled tab's document or one element of it |
@@ -224,12 +224,12 @@ eidolon tools | grep -c '"name": "librewolf_'
 to this host. `enabled_tabs: 0` means nobody has clicked the toolbar button on a
 tab yet — and nothing the tools can say changes that.
 
-The extension's own browser path is driven against the shipped `background.js`
-with a fake `browser` and a fake DOM, and every defect it pins has the pre-fix logic
-beside it as a witness that must still fail:
+The action-outcome layer is driven against the shipped `background.js` with a fake
+`browser` and a fake DOM, so the code strings the extension injects are actually
+run — not a mock of the observation:
 
 ```bash
-bash tests/librewolf/js/run.sh      # 309 checks, no browser, no network
+bash tests/librewolf/js/run.sh      # 53 checks, no browser, no network
 ```
 
 The code-generating functions added for popups, download-by-ref and regions have a
@@ -239,11 +239,15 @@ small harness of their own, in this checkout where the one above is not:
 node librewolf/extension/selftest.js   # 10 checks, no browser, no network
 ```
 
-That harness is a *fake browser*, not a mocked function: it has a tab list, a
-document per tab, optional site permissions a click asks for, and the events a
-real one fires. So the shipped browser half is driven the way a browser drives
-it — the toolbar click, a navigation, a tab closing — and the answers are read
-off the native port the extension posts to.
+It pins a changed click (a checkbox's own state, focus, a dialog, a counted
+mutation), a click that observes no change (`dispatched: true`, `outcome:
+"unchanged"` — never failure), a disabled control (`unavailable` with a reason,
+nothing dispatched), a valid submit (event fired, default not prevented,
+navigation possible), a validation refusal (`unavailable` /
+`constraint_validation`), a prevented submit (`blocked`), and a ref from another
+snapshot (refused, nothing runs). The wider fake-browser and disposable-headless
+harnesses that this README describes below are not part of this checkout; the
+focused harness is what this branch ships and runs.
 
 The checks that need no browser but do need the real binary — the native framing,
 the token file's rules, the launch arguments, and the generation/document binding
@@ -403,9 +407,11 @@ toolbar button.
   enablement ends while such a request is in flight, the answer says exactly that
   ("the page may already have been changed by it — an injected run cannot be
   recalled once it is dispatched — so this is an answer refused, not an action
-  undone") rather than claiming nothing ran. `tests/librewolf/js/run.sh` pins this
-  with a run held open on purpose while the tab is disabled: the click lands *and*
-  the answer is refused, and both are asserted. Emptying that window would take a
+  undone") rather than claiming nothing ran. Holding a run open on purpose while
+  the tab is disabled is how this was pinned — the click lands *and* the answer is
+  refused, and both are asserted — but that harness is not part of this checkout,
+  so the host half is what `service/tests/fake_extension.rs` still covers here.
+  Emptying that window would take a
   serialization point between revocation and dispatch — a queue that delays the
   revocation until an in-flight action has answered, or one that refuses to dispatch
   while a revocation is being processed — which is a design decision for an
@@ -673,15 +679,39 @@ toolbar button.
   `change`, `librewolf_scroll` moves a scroll position, `librewolf_back` calls
   `history.back()`. No trusted input event is delivered, so a widget that insists
   on one (some editors, some drag targets) will not take it — and the answer says
-  what was done rather than claiming more. `librewolf_click` reports `dispatched`
-  (the activation was delivered) and `effect: "not_observed"`: it cannot see the
-  page's response to a synthesized activation, so a click that did nothing and one
-  that worked read the same, and an effect has to be confirmed with a fresh read or
-  outline. `librewolf_type` refuses a read-only field and reports `text_equal` (the
-  field holds the text just set, read immediately after the events were dispatched)
-  and `connected` — the immediate state, not a promise that the text survives a later
-  re-render, a page's own normalising of its state, or a save, and never a field's
-  value.
+  what was done rather than claiming more.
+- **An action's outcome is bounded by its dispatch, and says so.** `click` and
+  `submit` read a small set of named facts immediately after the page's own
+  handlers have run, in the same document and the same task, and report them under
+  `observed`. The facts are the focused element (role and name), the target's own
+  state (connected, disabled, checked, selected, open, aria state), the open
+  dialogs (count and names), the document's `url` and `title`, and a bounded count
+  of DOM mutations (capped at 64, `capped: true` past that); `submit` adds whether
+  a `submit` event fired, whether a page handler cancelled its default, and how
+  many `invalid` events the form's own validation raised. Names are the outline's
+  names; no form control's value is read.
+
+  The vocabulary is deliberate. `changed` means at least one of those facts
+  differed at that instant. `unchanged` means none did — **not** "the action did
+  nothing": a handler may act later, or in a way none of these facts records, so a
+  lasting effect still has to be confirmed with a fresh read or outline.
+  `unavailable` means nothing was delivered (a disabled control; a form whose
+  constraint validation refused it; a form with no `requestSubmit`), and it carries
+  a `reason`. `blocked` means a submit was delivered and a page handler cancelled
+  its default. For a submit that fires uncancelled, `observed.submit.navigation_possible`
+  says the browser's default action is possible — not that a navigation or request
+  was seen.
+
+  A **navigation** the action starts is not observed at all. It is a different
+  document, the bridge ends the enablement on it, and the next step is a fresh
+  `librewolf_status`, a fresh click by the person, and a new outline. In particular,
+  a link click that navigates may read as `unchanged` here because the URL, title,
+  focus, dialogs and mutations were all unchanged in the instant before the
+  navigation committed; that is a limit of a same-task observation, not a report
+  that the link was dead. `librewolf_type` reports `text_equal` (the field holds the
+  text just set, read immediately after the events were dispatched) and `connected`
+  — the immediate state, not a promise that the text survives a later re-render, a
+  page's own normalising of its state, or a save, and never a field's value.
 - **`librewolf_navigate` is same-origin only.** A different origin is refused by
   the page-facing half *and* by the tool: a cross-origin navigation suspends the
   enablement and needs a person to click again, so no call can do it.
