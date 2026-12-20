@@ -470,7 +470,7 @@ impl State {
                     .unwrap_or_default()
             ),
             None => format!(
-                "tab {tab_id} is not enabled — click the librewolf bridge extension's toolbar button on that tab; the click is what enables it, and nothing here can do it for you. Use librewolf_tabs for the ids and titles"
+                "tab {tab_id} is not enabled — click the librewolf bridge extension's toolbar button on that tab; the click is what enables an existing tab, and nothing here can do it for you. librewolf_open can open a new tab and share it automatically, but only when that origin's site permission is already held. Use librewolf_tabs for the ids and titles"
             ),
         }
     }
@@ -674,9 +674,55 @@ impl Bridge {
         }))
     }
 
-    /// Issue a command that names no tab, and hand back its result. Only the
-    /// inventory is this: it reads the browser's tab list and nothing else, so
-    /// there is no document to bind it to.
+    /// Open a new tab at an http(s) url and share that new tab when the extension
+    /// already holds the site permission for its origin. The extension owns
+    /// creating the tab and auto-sharing it; this host checks the url before
+    /// anything is sent and requires the extension's answer to name a real tab.
+    pub async fn open(&self, args: &Value) -> Result<Value, String> {
+        let raw = args.get("url").and_then(Value::as_str).unwrap_or("").trim();
+        if raw.is_empty() {
+            return Err(
+                "open needs a url: an absolute http(s) address to open in a new tab".into(),
+            );
+        }
+        if !is_http(raw) {
+            return Err(format!(
+                "open only opens http(s) addresses, and {} is not one; nothing was opened",
+                quote(raw)
+            ));
+        }
+        if origin_of(raw).is_none() {
+            return Err(format!(
+                "the url {} could not be read as an origin; nothing was opened",
+                quote(raw)
+            ));
+        }
+        let out = self.unbound_command("open", json!({ "url": raw })).await?;
+        let tab_id = out
+            .get("tab_id")
+            .and_then(Value::as_i64)
+            .filter(|id| *id >= 0)
+            .ok_or(
+                "the extension did not answer with the id of the new tab; nothing is returned",
+            )?;
+        if out.get("shared").and_then(Value::as_bool) == Some(true) {
+            let st = self.lock();
+            if !st.tabs.get(&tab_id).is_some_and(|t| t.confirmed) {
+                return Err(format!(
+                    "the extension reported tab {tab_id} as shared, but this host holds no confirmed enablement for it; nothing is returned"
+                ));
+            }
+        }
+        let mut result = out;
+        if let Some(map) = result.as_object_mut() {
+            map.insert("untrusted".into(), json!(true));
+        }
+        Ok(result)
+    }
+
+    /// Issue a command that names no existing tab, and hand back its result. The
+    /// inventory names none, and `open` names only the tab it is about to create;
+    /// neither is bound to a document, so there is no identity to check.
     async fn unbound_command(&self, op: &str, args: Value) -> Result<Value, String> {
         {
             let st = self.lock();

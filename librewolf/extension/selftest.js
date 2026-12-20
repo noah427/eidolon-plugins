@@ -33,7 +33,14 @@ const check = (name, cond, detail) => {
 };
 
 // The extension, with the browser APIs it touches at load time stubbed to do nothing.
-const port = { postMessage() {}, onMessage: { addListener() {} }, onDisconnect: { addListener() {} } };
+const port = {
+    sent: [],
+    postMessage(m) {
+        this.sent.push(m);
+    },
+    onMessage: { addListener() {} },
+    onDisconnect: { addListener() {} },
+};
 const listener = { addListener() {} };
 const browser = {
     runtime: { connectNative: () => port, lastError: undefined },
@@ -302,8 +309,112 @@ check("the inventory queries every window", /browser\.tabs\.query\(\{\}\)/.test(
 check("the inventory note does not claim an absent popup is in another window", SOURCE.indexOf("not in this list is in another window") === -1);
 check("the inventory note names a hidden toolbar as the reason the click may not exist", /toolbar=no/.test(SOURCE));
 
-if (failures > 0) {
-    console.log("\n" + failures + " check(s) failed");
-    process.exit(1);
+// ---- open: the new-tab path ------------------------------------------------
+// The target check is pure; the auto-share path is driven against the same stub
+// browser, with a tab that is immediately complete and a permission that is
+// either held or not.
+{
+    const target = fn("openTarget")("https://example.test/a?b=1");
+    check(
+        "openTarget normalises an absolute http(s) url with its origin and pattern",
+        target.url === "https://example.test/a?b=1" &&
+            target.origin === "https://example.test" &&
+            target.pattern === "https://example.test/*",
+        JSON.stringify(target),
+    );
 }
-console.log("\nall checks passed");
+{
+    const target = fn("openTarget")("file:///etc/passwd");
+    check(
+        "openTarget refuses a non-http(s) address",
+        typeof target.error === "string" && target.error.indexOf("http(s)") !== -1,
+        JSON.stringify(target),
+    );
+}
+{
+    const target = fn("openTarget")("/relative");
+    check("openTarget refuses a relative address", typeof target.error === "string", JSON.stringify(target));
+}
+{
+    const target = fn("openTarget")("   ");
+    check("openTarget refuses an empty url", typeof target.error === "string", JSON.stringify(target));
+}
+
+(async () => {
+    const runOpen = fn("runOpen");
+    const created = [];
+    const pages = new Map();
+    const resultFor = (id) =>
+        port.sent.filter((m) => m.type === "result" && m.id === id).slice(-1)[0];
+    const stateNow = () => port.sent.filter((m) => m.type === "state").slice(-1)[0];
+
+    browser.tabs.create = async (opts) => {
+        const id = 90 + created.length;
+        created.push(opts);
+        pages.set(id, {
+            id,
+            url: opts.url,
+            status: "complete",
+            title: "Opened page " + id,
+            openerTabId: undefined,
+        });
+        return { id, url: opts.url };
+    };
+    browser.tabs.get = async (id) => {
+        const t = pages.get(id);
+        if (!t) throw new Error("no such tab");
+        return t;
+    };
+    browser.tabs.executeScript = async (id) => {
+        const t = pages.get(id);
+        return [{ href: t.url, time_origin: 42, nonce: "nonce-open-" + id }];
+    };
+    browser.permissions.contains = async () => true;
+
+    await runOpen(701, { url: "https://example.test/opened" });
+    const r1 = resultFor(701);
+    check(
+        "open creates a tab at the url and shares it when the origin permission is already held",
+        r1 && r1.ok === true && r1.result.shared === true && r1.result.tab_id === 90 &&
+            created[0] && created[0].url === "https://example.test/opened",
+        JSON.stringify(r1),
+    );
+    const s1 = stateNow();
+    check(
+        "the auto-shared tab is announced as enabled with its origin",
+        s1 && s1.tabs.some((t) => t.tab_id === 90 && t.origin === "https://example.test" && t.confirmed === true),
+        JSON.stringify(s1),
+    );
+
+    browser.permissions.contains = async () => false;
+    await runOpen(702, { url: "https://other.test/x" });
+    const r2 = resultFor(702);
+    check(
+        "without the site permission the tab is opened but left unshared, with the reason",
+        r2 && r2.ok === true && r2.result.opened === true && r2.result.shared === false &&
+            r2.result.needs_permission === "https://other.test/*" &&
+            r2.result.tab_id === 91,
+        JSON.stringify(r2),
+    );
+    const s2 = stateNow();
+    check(
+        "an unshared opened tab is not in the enabled set",
+        s2 && !s2.tabs.some((t) => t.tab_id === 91),
+        JSON.stringify(s2),
+    );
+
+    const before = created.length;
+    await runOpen(703, { url: "javascript:alert(1)" });
+    const r3 = resultFor(703);
+    check(
+        "an invalid url is refused before any tab is created",
+        r3 && r3.ok === false && created.length === before,
+        JSON.stringify(r3),
+    );
+
+    if (failures > 0) {
+        console.log("\n" + failures + " check(s) failed");
+        process.exit(1);
+    }
+    console.log("\nall checks passed");
+})();
