@@ -5,11 +5,16 @@
 //
 // What this half owns, and what it deliberately does not:
 //
-//   * The toolbar click is the *only* way a tab is ever enabled on its own. No
-//     message, command or API can enable one, and no path here enables one on its
-//     own. The click is also the only place a tab's *own* site permission is
-//     asked for, so the ask happens inside the person's gesture and names the
-//     narrowest origin the clicked tab needs. Clicking again revokes. Each tab is
+//   * A tab is enabled in one of two ways, and only two. A person clicks the
+//     toolbar button on an existing tab — that click is the only way an
+//     *existing* tab is ever enabled, and it is also the only place a tab's own
+//     site permission is asked for, inside the person's gesture. Or the
+//     assistant asks `op: "open"` to open a *new* tab; that verb creates exactly
+//     one tab and auto-shares only that tab, and only when the site permission
+//     for the origin it landed on is already held (Firefox refuses a permission
+//     ask with no user gesture behind it). Without that permission the new tab
+//     stays open and unshared. No message, command or API enables any other tab.
+//     Clicking the toolbar button on an enabled tab revokes it. Each tab is
 //     enabled independently and a browser restart enables nothing: this page's
 //     state is memory, and a memory dies with its browser.
 //   * A second, explicit gesture — a click on the page action shown on an enabled
@@ -165,6 +170,30 @@ function patternOf(url) {
     } catch (e) {
         return null;
     }
+}
+
+/// The target of `op: "open"`: an absolute http(s) url, normalised, with the
+/// exact origin and the match pattern the site permission needs.
+function openTarget(url) {
+    if (typeof url !== "string" || url.trim().length === 0) {
+        return { error: "open needs a url: an absolute http(s) address to open in a new tab" };
+    }
+    let parsed;
+    try {
+        parsed = new URL(url.trim());
+    } catch (e) {
+        return { error: "open needs an absolute http(s) url; " + JSON.stringify(url) + " could not be parsed as one" };
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return { error: "open only opens http(s) addresses; " + JSON.stringify(url) + " is not one" };
+    }
+    const href = parsed.href;
+    const origin = originOf(href);
+    const pattern = patternOf(href);
+    if (!origin || !pattern) {
+        return { error: "the url " + JSON.stringify(url) + " could not be read as an origin" };
+    }
+    return { url: href, origin: origin, pattern: pattern };
 }
 
 // ---- the native port -------------------------------------------------------
@@ -1127,8 +1156,9 @@ async function onCommand(msg) {
     const op = msg.op;
 
     // The inventory names no tab and grants none: it is a listing, and it runs
-    // with nothing enabled.
+    // with nothing enabled. `open` names no existing tab either: it creates one.
     if (op === "tabs") return runTabs(id);
+    if (op === "open") return runOpen(id, msg.args || {});
 
     const tabId = typeof msg.tab_id === "number" ? msg.tab_id : null;
     const entry = tabId === null ? null : enabled.get(tabId);
@@ -1138,7 +1168,7 @@ async function onCommand(msg) {
             null,
             false,
             null,
-            "tab " + tabId + " is not enabled — the extension's toolbar button on that tab is what enables it, and nothing here can do it for you",
+            "tab " + tabId + " is not enabled — the extension's toolbar button on that tab is what enables an existing tab, and nothing here can do it for you (librewolf_open can open a new tab and share it automatically when that origin's site permission is already held)",
         );
         return;
     }
@@ -1257,6 +1287,200 @@ async function runTabs(id) {
     reply(id, null, true, {
         tabs: listed,
         note: "an inventory of this browser's tabs — title and id, whether each one is enabled, and (opened_from) the tab a popup or a target=_blank link came from — and nothing more: listing a tab enables nothing, reads nothing, and grants nothing. A tab a page opened is its own tab: the opener's click, and the site permission that click asked for, do not extend to it. To enable it on its own, click the extension's toolbar button on the popup itself, when that popup has a toolbar showing the button. A shared tab (sharing: true) is one whose operator clicked its page action to follow the tabs it opens: a descendant is attached only when its exact origin was approved for that tree, and a descendant whose origin is not approved is listed with awaiting_approval — still not enabled, not read, not injected. This query already covers every window, so a popup that is absent from this list is not hidden in another one: it may have no toolbar (a window.open features string such as toolbar=no), it may be a private-window tab this extension is not allowed to see, or it may not exist any more.",
+    });
+}
+
+/// Wait (bounded) for a newly created tab to settle on an http(s) document.
+/// Returns {gone, settled, tab}: `gone` when the tab vanished, `settled` when
+/// it is complete on an http(s) address, and the last tab read otherwise.
+async function waitForTabSettled(tabId, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+        let tab = null;
+        try {
+            tab = await browser.tabs.get(tabId);
+        } catch (e) {
+            return { gone: true, settled: false, tab: null };
+        }
+        if (!tab) return { gone: true, settled: false, tab: null };
+        const settled = (!tab.status || tab.status === "complete") && isHttp(tab.url);
+        if (settled) return { gone: false, settled: true, tab: tab };
+        if (Date.now() >= deadline) return { gone: false, settled: false, tab: tab };
+        await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+}
+
+/// Open a *new* tab at an http(s) url and auto-share that tab when the site
+/// permission for the origin it actually lands on is already held.
+///
+/// This is the one path that enables a tab with no toolbar click, and it can
+/// only ever enable the tab it just created. `permissions.request()` needs a
+/// user gesture and this command has none: when the origin's permission is not
+/// already held (by another enabled tab, or by the operator granting the
+/// all-sites permission) the tab is left open and unshared, and the answer says
+/// so — the toolbar click on it is how a person enables it.
+async function runOpen(id, args) {
+    const target = openTarget(args && args.url);
+    if (target.error) return reply(id, null, false, null, target.error);
+
+    let created = null;
+    try {
+        created = await browser.tabs.create({ url: target.url, active: true });
+    } catch (e) {
+        return reply(
+            id,
+            null,
+            false,
+            null,
+            "the browser would not open a tab: " + (e && e.message ? e.message : e),
+        );
+    }
+    if (!created || typeof created.id !== "number") {
+        return reply(id, null, false, null, "the browser opened no tab this bridge can name");
+    }
+    const tabId = created.id;
+
+    const waited = await waitForTabSettled(tabId, 15000);
+    if (waited.gone) {
+        return reply(id, null, false, null, "the new tab closed before it could be shared");
+    }
+    const tab = waited.tab;
+    const title = (tab && tab.title) || "";
+    const landed = tab && typeof tab.url === "string" ? tab.url : "";
+    if (!waited.settled) {
+        return reply(id, null, true, {
+            opened: true,
+            shared: false,
+            tab_id: tabId,
+            url: landed,
+            title: title,
+            reason:
+                "the new tab did not finish loading within 15 seconds, so it was left unshared; when it has loaded, click the extension's toolbar button on it to enable it",
+            untrusted: true,
+        });
+    }
+    const origin = originOf(landed);
+    const pattern = patternOf(landed);
+    if (!isHttp(landed) || !origin || !pattern) {
+        return reply(id, null, true, {
+            opened: true,
+            shared: false,
+            tab_id: tabId,
+            url: landed,
+            title: title,
+            reason:
+                "the new tab landed on " +
+                JSON.stringify(landed) +
+                ", which is not an http(s) address the bridge can share; it is open and nothing was read or injected into it",
+            untrusted: true,
+        });
+    }
+
+    const already = enabled.get(tabId);
+    if (already) {
+        return reply(id, null, true, {
+            opened: true,
+            shared: true,
+            tab_id: tabId,
+            url: already.url,
+            title: title || already.title || "",
+            origin: already.origin,
+            note: "this tab is already enabled",
+            untrusted: true,
+        });
+    }
+
+    // `permissions.request` needs a user gesture. This command has none, so the
+    // permission has to be held already; asking here would be refused by the
+    // browser, and a waiting prompt cannot be opened from a tool call.
+    if (!(await holdsOrigin(pattern))) {
+        return reply(id, null, true, {
+            opened: true,
+            shared: false,
+            tab_id: tabId,
+            url: landed,
+            title: title,
+            origin: origin,
+            needs_permission: pattern,
+            reason:
+                "the site permission for " +
+                pattern +
+                " is not held, and the extension cannot ask for one without a person's click; the tab is open and unshared — click the extension's toolbar button on it to enable it",
+            untrusted: true,
+        });
+    }
+
+    // Two reads of the same document identity, exactly like the click path, and
+    // no await between the second read and the record.
+    const first = await probe(tabId);
+    if (!first || typeof first.href !== "string" || originOf(first.href) !== origin) {
+        return reply(id, null, true, {
+            opened: true,
+            shared: false,
+            tab_id: tabId,
+            url: landed,
+            title: title,
+            origin: origin,
+            reason:
+                "the opened tab's document could not be identified (a restricted or privileged page?), so it was left unshared; it is open and nothing was read or injected into it",
+            untrusted: true,
+        });
+    }
+    const again = await probe(tabId);
+    if (
+        !again ||
+        again.href !== first.href ||
+        again.time_origin !== first.time_origin ||
+        again.nonce !== first.nonce ||
+        originOf(again.href) !== origin
+    ) {
+        return reply(id, null, true, {
+            opened: true,
+            shared: false,
+            tab_id: tabId,
+            url: first.href || landed,
+            title: title,
+            origin: origin,
+            reason:
+                "the new tab's document changed while it was being shared, so it was left unshared; click the extension's toolbar button on it to enable it",
+            untrusted: true,
+        });
+    }
+
+    generation += 1;
+    enabled.set(tabId, {
+        tab_id: tabId,
+        url: again.href || landed,
+        title: title,
+        origin: origin,
+        pattern: pattern,
+        generation: generation,
+        nonce: again.nonce,
+        time_origin: again.time_origin,
+        confirmed: true,
+        enabled_at_ms: Date.now(),
+        opener_tab_id:
+            typeof created.openerTabId === "number" && created.openerTabId !== tabId
+                ? created.openerTabId
+                : null,
+        share_root: false,
+        shared_from: null,
+        shared_root: null,
+    });
+    if (awaiting.has(tabId)) awaiting.delete(tabId);
+    showOptIn(tabId);
+    log("enabled tab", tabId, "on", origin, "as generation", generation, "(opened by librewolf_open)");
+    announce(null);
+    reply(id, null, true, {
+        opened: true,
+        shared: true,
+        tab_id: tabId,
+        url: again.href || landed,
+        title: title,
+        origin: origin,
+        pattern: pattern,
+        note: "the new tab was opened and shared automatically; it is an ordinary enablement from here on, with the same navigation rules and the same toolbar-button detach as any other enabled tab",
+        untrusted: true,
     });
 }
 

@@ -2531,6 +2531,98 @@ fn the_inventory_is_listed_with_nothing_enabled_and_enables_nothing() {
 }
 
 #[test]
+fn open_creates_a_new_tab_and_accepts_a_shared_answer_only_with_its_enablement() {
+    let mut host = Host::start();
+    // The url is checked before anything is sent.
+    let missing = host.call("open", json!({}));
+    assert_eq!(missing["ok"], json!(false));
+    assert!(missing["error"].as_str().unwrap().contains("url"), "{missing}");
+    let non_http = host.call("open", json!({"url": "file:///etc/passwd"}));
+    assert_eq!(non_http["ok"], json!(false));
+    assert!(non_http["error"].as_str().unwrap().contains("http(s)"), "{non_http}");
+    assert!(host.inbox.try_recv().is_err(), "a bad url should send no command");
+
+    host.hello();
+    let port = host.port;
+    let token = host.token.clone();
+    let caller = std::thread::spawn(move || {
+        let body = json!({
+            "method": "open",
+            "args": {"url": "https://example.com/new"}
+        })
+        .to_string();
+        request(port, "POST", "/call", Some(&token), Some(&body))
+    });
+    // The open command names no existing tab: the extension creates the tab.
+    let cmd = host.command();
+    assert_eq!(cmd["op"], json!("open"));
+    assert_eq!(cmd["tab_id"], Value::Null);
+    assert_eq!(cmd["generation"], Value::Null);
+    assert_eq!(cmd["args"]["url"], json!("https://example.com/new"));
+    let id = cmd["id"].as_u64().unwrap();
+    // The extension announces the new enablement before it answers.
+    host.state(
+        json!([{
+            "tab_id": 12, "url": "https://example.com/new", "title": "New",
+            "origin": "https://example.com", "generation": 1,
+            "time_origin": 5.0, "nonce": "nonce-open", "confirmed": true,
+            "enabled_at_ms": 1,
+        }]),
+        Value::Null,
+    );
+    host.send(json!({
+        "v": 2, "type": "result", "id": id, "ok": true, "tab_id": null,
+        "result": {
+            "opened": true, "shared": true, "tab_id": 12,
+            "url": "https://example.com/new", "title": "New",
+            "origin": "https://example.com"
+        }
+    }));
+    let (_, body) = caller.join().unwrap();
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["ok"], json!(true), "{v}");
+    assert_eq!(v["result"]["opened"], json!(true), "{v}");
+    assert_eq!(v["result"]["shared"], json!(true), "{v}");
+    assert_eq!(v["result"]["tab_id"], json!(12), "{v}");
+    assert_eq!(v["result"]["untrusted"], json!(true), "{v}");
+    assert_eq!(host.health()["enabled_tabs"], json!(1));
+}
+
+#[test]
+fn open_refuses_a_shared_claim_the_host_cannot_confirm() {
+    let mut host = Host::start();
+    host.hello();
+    let port = host.port;
+    let token = host.token.clone();
+    let caller = std::thread::spawn(move || {
+        let body = json!({
+            "method": "open",
+            "args": {"url": "https://example.com/new"}
+        })
+        .to_string();
+        request(port, "POST", "/call", Some(&token), Some(&body))
+    });
+    let cmd = host.command();
+    let id = cmd["id"].as_u64().unwrap();
+    // No state frame: the host holds no enablement for the tab the extension
+    // claims to have shared, so the claim is refused rather than returned.
+    host.send(json!({
+        "v": 2, "type": "result", "id": id, "ok": true, "tab_id": null,
+        "result": {
+            "opened": true, "shared": true, "tab_id": 12,
+            "url": "https://example.com/new"
+        }
+    }));
+    let (_, body) = caller.join().unwrap();
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["ok"], json!(false), "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("no confirmed enablement"),
+        "{v}"
+    );
+}
+
+#[test]
 fn two_enabled_tabs_are_two_boundaries() {
     let mut host = Host::start();
     host.hello();

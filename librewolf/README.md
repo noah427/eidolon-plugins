@@ -2,12 +2,15 @@
 
 Work with the tabs a person **enables** in their **own** LibreWolf session, by
 clicking a toolbar button on each one: an inventory of every tab, and on an
-enabled one read, outline, click, type, send a key or chord, scroll, navigate and go back. No browser
-of our own, no JS injection, and no browsing on the assistant's behalf.
+enabled one read, outline, click, type, send a key or chord, scroll, navigate and go back.
+An agent can also ask the extension to **open a new tab** at an http(s) url; that new
+tab is shared automatically when the site permission for its origin is already held,
+and otherwise stays open and unshared. No browser of our own and no arbitrary JS.
 
 | tool | does |
 |---|---|
 | `librewolf_tabs` | every tab of the browser, by title and id, marked enabled or not |
+| `librewolf_open` | open a new tab at an http(s) url and share it automatically when that origin's site permission is already held |
 | `librewolf_status` | the enabled tabs, the document each is showing, and why the last one ended |
 | `librewolf_read` | one enabled tab's visible text |
 | `librewolf_structure` | a DOM-derived outline of one enabled tab: refs, roles, state, destinations, rects and occlusion |
@@ -100,7 +103,7 @@ same host has left it.
 
 *(This repository is a fork of `dxcently/eidolon-plugins`; the install line above names the fork, because the fork is where this plugin ships from.)*
    eidolon plugins trust librewolf
-   for v in status tabs read structure prepare_pointer field_value click type key \
+   for v in status tabs open read structure prepare_pointer field_value click type key \
             select set_checked submit screenshot download events watch scroll navigate \
             back detach; do
      eidolon plugins grant librewolf_$v file:~/.config/eidolon/librewolf.token
@@ -242,8 +245,9 @@ A page can open another tab or a popup — `window.open`, `target=_blank`, a lin
 page. By default that tab is a **separate tab**, and none of what the click on the
 opener did extends to it:
 
-- the **enablement** is per tab. No message, command or tool enables a tab, and a tab
-  is never enabled on the strength of its opener's click;
+- the **enablement** is per tab. No message, command or tool enables an existing tab,
+  and a tab is never enabled on the strength of its opener's click; the one tab a tool
+  can enable is the new tab `librewolf_open` itself creates (see below);
 - the **site permission** the opener's click asked for (`https://example.test/*`) is
   Firefox's per-origin permission, but this bridge's boundary is one record per tab.
   A popup on the same origin that nobody clicked is not in `librewolf_tabs` as
@@ -268,6 +272,23 @@ click. The `librewolf_status` record of such a tab carries the same fact as
 Unless the operator has opted into sharing (§ below), the bridge does **not** follow a
 popup, enable it, or read it because its opener was enabled. Nor does it close a popup,
 or move one into a tab.
+
+### Opening a new tab
+
+`librewolf_open` asks the extension to create one new tab at an absolute http(s) url.
+The new tab is opened in the operator's own browser and is **shared automatically** —
+added to the enabled set with the same document identity and navigation rules as a
+tab enabled by a click — when the extension already holds the site permission for the
+origin the tab lands on. That permission is already held when the operator has enabled
+another tab on that origin, or has granted the extension's optional all-sites
+permission in `about:addons`.
+
+Firefox refuses `permissions.request()` without a user gesture, and a native command
+has none, so `librewolf_open` cannot ask for a new origin's permission. If the origin is
+not permitted, the tab is still opened and the answer says `shared: false` with
+`needs_permission` naming the pattern; the extension does not read, inject into, or
+claim to have enabled that tab. A click on the extension's toolbar button on it is what
+enables it. The one tab `librewolf_open` can ever enable is the tab it just created.
 
 ### Sharing the tabs a tab opens
 
@@ -491,18 +512,20 @@ another. Say which is which:
   After that, a read runs with no person in the loop — which is the intended
   shape, because the person in the loop is the click, not a prompt. `tabs`,
   `status`, `read`, `structure` and `prepare_pointer` are declared `read_only`
-  because they change nothing in the browser; `click`, `type`, `key`, `scroll`, `navigate`, `back` and
-  `detach` are `mutating` because they change the page's state or the bridge's.
+  because they change nothing in the browser; `click`, `type`, `key`, `scroll`, `navigate`, `back`, `open` and
+  `detach` are `mutating` because they change the page's state, the browser's tabs, or the bridge's.
   A tool that is *sensitive* is not the same as a tool that *mutates*, and
   labelling a read `mutating` would only buy a prompt, not a check. If an operator
   would rather be asked on every read, the class is a one-line change and the gate
   will ask — but that is a choice about prompts, not about exposure.
-- **The click is the consent for the content.** A click enables exactly one tab,
-  and nothing in this plugin can enable, renew, or re-use one: there is no verb
-  that enables a tab, `librewolf_status` reports what the clicks created, and every
-  other verb refuses when a tab is not enabled. `activeTab` is granted to that
-  click and to nothing else; the site permission the click asks for is what lets
-  control survive a same-origin navigation. Firefox documents `activeTab` as tied
+- **The click is the consent for the content.** A click enables exactly one existing tab,
+  and no verb can enable, renew, or re-use an existing tab: the only other enablement
+  is `librewolf_open`'s own newly created tab, shared only when that origin's site
+  permission is already held. `librewolf_status` reports what the clicks and opens
+  created, and every other verb refuses when a tab is not enabled. `activeTab` is
+  granted to that click and to nothing else; the site permission the click asks for
+  is what lets control survive a same-origin navigation. Firefox documents `activeTab`
+  as tied
   to the document it was given for, and this plugin does not depend on that: **it
   withdraws the document itself** the moment the browser says the tab is loading,
   ends the enablement on a cross-origin navigation, on the tab's close, on a
@@ -698,6 +721,11 @@ toolbar button.
 - **`librewolf_navigate` is same-origin only.** A different origin is refused by
   the page-facing half *and* by the tool: a cross-origin navigation suspends the
   enablement and needs a person to click again, so no call can do it.
+- **`librewolf_open` shares only a site permission already held.** It can create a new
+  tab but cannot open a permission prompt, because Firefox refuses `permissions.request`
+  without a user gesture and a tool call has none. A new tab on an origin the extension
+  is not already permitted for is opened unshared, and the answer names the pattern it
+  would need; clicking the toolbar button on the tab asks for it and enables the tab.
 - **No JS verb, and no arbitrary script.** The extension runs the code strings it
   ships and nothing else: the injected payloads are the read, the outline, the
   pointer geometry, the identity probe and the acting runs. There is no `script` argument anywhere in
@@ -767,7 +795,10 @@ and the rule that an answer is returned only for the tab *and the document* it w
 asked about, and `src/main.rs` is the endpoint and the stdio channel. The
 extension is `extension/`: an MV2 persistent background page with
 `nativeMessaging`, `activeTab` and `tabs`, and one optional host permission it
-asks for per click and releases when the last tab on that host is disabled.
+asks for at click time (and releases when the last tab on that host is disabled). A
+new tab created by `librewolf_open` is shared automatically only when that
+origin's permission is already held — by an enabled tab or by the operator
+granting the optional all-sites permission in `about:addons`.
 
 The extension sends a heartbeat every five seconds, and anything at all from it
 resets the host's clock (see the last two Limits). `cargo test -p eidolon-librewolf`
