@@ -12,7 +12,7 @@ use tokio_tungstenite::{WebSocketStream, connect_async, tungstenite::Message};
 
 use crate::{
     App,
-    fluxer::{BOT, FORUM, GUILD},
+    fluxer::{FORUM, GUILD},
     relay, wait,
 };
 
@@ -70,7 +70,10 @@ impl Session {
         match frame["t"].as_str() {
             Some("READY" | "RESUMED") => {
                 if frame["t"] == "READY" {
-                    ensure!(data["user"]["id"] == BOT, "unexpected gateway account");
+                    ensure!(
+                        data["user"]["id"] == app.api.bot_id,
+                        "unexpected gateway account"
+                    );
                     self.id = Some(
                         data["session_id"]
                             .as_str()
@@ -101,8 +104,13 @@ impl Session {
             Some("THREAD_DELETE")
                 if self.id.is_some() && data["parent_id"] == FORUM && data["guild_id"] == GUILD =>
             {
+                // A partial delete may omit owner_id. In that case only trust
+                // a binding whose ownership this bot has already verified.
                 if let Some(id) = data["id"].as_str()
-                    && app.bindings.snapshot().contains_key(id)
+                    && let Some(binding) = app.bindings.snapshot().get(id)
+                    && data
+                        .get("owner_id")
+                        .map_or(binding.verified, |owner| owner == &app.api.bot_id)
                 {
                     app.bindings.close(id)?;
                 }

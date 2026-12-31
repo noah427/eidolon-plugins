@@ -12,7 +12,6 @@ use tokio::io::AsyncWriteExt;
 
 pub const FORUM: &str = "1588098979680223232";
 pub const GUILD: &str = "1588078072110776320";
-pub const BOT: &str = "1588086556147580933";
 pub const OPERATOR: &str = "1579003733386199040";
 const ORIGIN: &str = "https://chat.mnemx.ai";
 const GATEWAY: &str = "wss://chat.mnemx.ai/gateway";
@@ -22,46 +21,45 @@ pub struct Api {
     http: Client,
     origin: String,
     pub token: String,
+    pub bot_id: String,
 }
 
 pub fn is_id(s: &str) -> bool {
     !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok()
 }
 
-fn thread_id(channel: &Value) -> Result<&str> {
-    ensure!(
-        channel["guild_id"] == GUILD
-            && channel["parent_id"] == FORUM
-            && channel["type"] == 11
-            && channel["owner_id"] == BOT,
-        "not a Meli thread in the sessions forum"
-    );
-    channel["id"]
-        .as_str()
-        .filter(|s| is_id(s))
-        .context("invalid thread id")
-}
-
 impl Api {
-    pub fn new(token: String) -> Result<Self> {
-        Ok(Self {
+    pub async fn new(token: String) -> Result<Self> {
+        Self::with_origin(token, ORIGIN.into()).await
+    }
+
+    #[cfg(test)]
+    pub async fn fake(origin: String) -> Result<Self> {
+        Self::with_origin("fake-test-key".into(), origin).await
+    }
+
+    async fn with_origin(token: String, origin: String) -> Result<Self> {
+        let mut api = Self {
             http: Client::builder()
                 .user_agent("eidolon-fluxer/0.1")
                 .timeout(Duration::from_secs(20))
                 .redirect(redirect::Policy::none())
                 .no_proxy()
                 .build()?,
-            origin: ORIGIN.into(),
-            token,
-        })
-    }
-
-    #[cfg(test)]
-    pub fn fake(origin: String) -> Self {
-        Self {
             origin,
-            ..Self::new("fake-test-key".into()).unwrap()
-        }
+            token,
+            bot_id: String::new(),
+        };
+        let me = api
+            .request("users/@me", None)
+            .await
+            .context("cannot resolve Fluxer bot identity via GET /api/v1/users/@me")?;
+        api.bot_id = me["id"]
+            .as_str()
+            .filter(|s| is_id(s))
+            .context("invalid bot id from GET /api/v1/users/@me")?
+            .to_owned();
+        Ok(api)
     }
 
     // Don't surface response bodies, signed URLs, gateway frames or headers
@@ -98,9 +96,23 @@ impl Api {
         Ok(format!("{GATEWAY}?v=1&encoding=json"))
     }
 
+    fn thread_id<'a>(&self, channel: &'a Value) -> Result<&'a str> {
+        ensure!(
+            channel["guild_id"] == GUILD
+                && channel["parent_id"] == FORUM
+                && channel["type"] == 11
+                && channel["owner_id"] == self.bot_id,
+            "not a thread owned by this bot in the sessions forum"
+        );
+        channel["id"]
+            .as_str()
+            .filter(|s| is_id(s))
+            .context("invalid thread id")
+    }
+
     pub async fn verify(&self, thread: &str) -> Result<()> {
         let channel = self.request(&format!("channels/{thread}"), None).await?;
-        ensure!(thread_id(&channel)? == thread, "unexpected thread id");
+        ensure!(self.thread_id(&channel)? == thread, "unexpected thread id");
         Ok(())
     }
 
@@ -109,7 +121,7 @@ impl Api {
         let post = self.request(&format!("channels/{FORUM}/threads"), Some(json!({
             "name": title, "message": {"content": "Connected to Eidolon. New assistant replies will appear here.", "allowed_mentions": {}}
         }))).await?;
-        Ok(thread_id(&post)?.into())
+        Ok(self.thread_id(&post)?.into())
     }
 
     pub async fn post(&self, thread: &str, text: &str, nonce: Option<&str>) -> Result<String> {

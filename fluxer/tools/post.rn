@@ -1,7 +1,7 @@
 pub fn manifest() {
     #{
         name: "fluxer_post",
-        description: "Send text as Meli into one bound Fluxer thread. This is an extra post, not required for automatic replies. Mentions are disabled.",
+        description: "Send text to one bound Fluxer thread as the bot shown by fluxer_status. This is an extra post, not required for automatic replies. Mentions are disabled.",
         approval: "mutating",
         input_schema: #{
             "type": "object",

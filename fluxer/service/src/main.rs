@@ -1,4 +1,4 @@
-//! Loopback control plane for Meli. The REST reader is always available;
+//! Loopback control plane for Fluxer. The REST reader is always available;
 //! operating a session's operator door requires explicit gateway opt-in.
 mod bindings;
 mod fluxer;
@@ -88,7 +88,7 @@ async fn main() -> Result<()> {
         );
     }
     let app = Arc::new(App {
-        api: Api::new(token(&config.join("secrets/fluxer-meli-bot.key"))?)?,
+        api: Api::new(token(&config.join("secrets/fluxer-meli-bot.key"))?).await?,
         host,
         bindings: Bindings::load(home.join(".local/share/eidolon/fluxer-sessions.json"))?,
         gateway: Mutex::default(),
@@ -156,7 +156,7 @@ impl App {
                 Ok(
                     json!({"gateway_enabled":self.enabled, "gateway_connected":gateway.connected,
                     "gateway_error":gateway.error, "guild_id":GUILD, "forum_id":FORUM,
-                    "operator_id":OPERATOR, "bound_threads":self.bindings.snapshot().len()}),
+                    "bot_id":self.api.bot_id, "operator_id":OPERATOR, "bound_threads":self.bindings.snapshot().len()}),
                 )
             }
             "channels" => self.api.channels().await,

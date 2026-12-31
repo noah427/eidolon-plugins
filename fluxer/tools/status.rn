@@ -1,7 +1,7 @@
 pub fn manifest() {
     #{
         name: "fluxer_status",
-        description: "Report whether Meli is connected to the Fluxer gateway, the fixed sessions forum, operator ID, bound thread count and any gateway error. Does not post.",
+        description: "Report the bot ID resolved from the service's token, gateway connection status and any error, the fixed sessions forum, operator ID and bound thread count. Does not post.",
         approval: "read_only",
         input_schema: #{
             "type": "object",

@@ -11,7 +11,7 @@ use tokio::{
 
 use crate::{
     App,
-    fluxer::{BOT, OPERATOR, is_id},
+    fluxer::{OPERATOR, is_id},
     reads,
 };
 
@@ -47,7 +47,7 @@ impl Feed {
         let summary = Arc::new(Summary {
             id,
             message: reads::message(event),
-            bot: event["author"]["bot"] == true || event["author"]["id"] == BOT,
+            bot: event["author"]["bot"] == true,
             mentions: event["mentions"]
                 .as_array()
                 .into_iter()
@@ -141,19 +141,22 @@ impl<'a> Filters<'a> {
         Ok(filters)
     }
 
-    fn matches(&self, summary: &Summary) -> bool {
+    fn matches(&self, summary: &Summary, bot_id: &str) -> bool {
         let m = &summary.message;
         let author = &m["author_id"];
+        let own = author == bot_id;
         let mentions = |id: &str| summary.mentions.iter().any(|user| user == id);
-        (author != BOT || self.author_id == Some(BOT))
+        (!own || self.author_id == Some(bot_id))
             && self.after.is_none_or(|id| summary.id > id)
             && self.channel_id.is_none_or(|id| m["channel_id"] == id)
             && self.author_id.is_none_or(|id| author == id)
             && (!self.from_operator || author == OPERATOR)
-            && self.from_bots.is_none_or(|bots| bots == summary.bot)
+            && self
+                .from_bots
+                .is_none_or(|bots| bots == (summary.bot || own))
             && self.reply_to.is_none_or(|id| m["reply_to"] == id)
             && self.mentions.is_none_or(mentions)
-            && (!self.mentions_me || mentions(BOT))
+            && (!self.mentions_me || mentions(bot_id))
             && match self.has {
                 Some("image") => m["attachments"].as_array().is_some_and(|files| {
                     files.iter().any(|file| {
@@ -201,7 +204,8 @@ impl App {
             json!({"matched":true, "timed_out":false,
             "waited_ms":start.elapsed().as_millis(), "message":summary.message})
         };
-        if let Some(summary) = recent.into_iter().find(|m| filters.matches(m)) {
+        let matches = |summary: &Summary| filters.matches(summary, &self.api.bot_id);
+        if let Some(summary) = recent.into_iter().find(|m| matches(m)) {
             return Ok(matched(&summary));
         }
         let deadline = sleep_until(start + Duration::from_secs(filters.timeout_s));
@@ -213,7 +217,7 @@ impl App {
                 next = rx.recv() => next,
             };
             match next {
-                Ok((seq, summary)) if seq > cursor && filters.matches(&summary) => {
+                Ok((seq, summary)) if seq > cursor && matches(&summary) => {
                     return Ok(matched(&summary));
                 }
                 Ok(_) => continue,

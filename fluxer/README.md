@@ -1,8 +1,8 @@
 # fluxer
 
 Chat with a running Eidolon session from the `sessions` forum on
-[chat.mnemx.ai](https://chat.mnemx.ai). Meli#2200 opens one public post per
-bound session in Ἑστία (guild `1588078072110776320`, forum
+[chat.mnemx.ai](https://chat.mnemx.ai). The configured bot opens one public
+post per bound session in Ἑστία (guild `1588078072110776320`, forum
 `1588098979680223232`). Installing the plugin creates **no posts**.
 
 **Everyone who can see the post can read the session's new assistant text**,
@@ -13,7 +13,7 @@ session for work you want to share.
 
 | Tool | What it does |
 |---|---|
-| `fluxer_status` | Show the gateway state, last connection error and binding count. |
+| `fluxer_status` | Show the bot ID, gateway state, last connection error and binding count. |
 | `fluxer_threads` | List local bindings, session IDs, verification and relay errors. |
 | `fluxer_channels` | List accessible guild channels and active threads. |
 | `fluxer_history` | Read messages from a channel or thread ID, not the forum itself. |
@@ -34,8 +34,9 @@ not a thread binding. To wait for “ready” (case-insensitive), use
 `{"channel_id":"<channel-id>","from_operator":true,"contains":"ready","timeout_s":30}`.
 All filters must match. You can also filter by `author_id`, `from_bots`,
 `mentions` (user ID), `mentions_me`, `reply_to` (message ID) and `has`
-(`image` attachment, any `file` attachment or a `link` embed). Meli's own
-messages are ignored unless you specify `"author_id":"1588086556147580933"`.
+(`image` attachment, any `file` attachment or a `link` embed). `mentions_me`
+refers to the configured bot. Its own messages are ignored unless you set
+`author_id` to the `bot_id` returned by `fluxer_status`.
 A match returns the same message summary as history; otherwise `timed_out`
 is true after 1–300 seconds (default 60). Waits never send messages to sessions.
 
@@ -53,9 +54,12 @@ Reserve `127.0.0.1:8098` for `eidolon-fluxer`. The bot needs to see and read the
 guild channels, create forum posts and send messages in threads.
 
 The operator supplies the **bare** bot token once, in a private regular file
-owned by the service user, mode 0600. On the host that file is
-`/home/noah/.config/eidolon/secrets/fluxer-meli-bot.key`. Never copy it into
-the plugin, pass it on the command line or print it. Check only its metadata:
+owned by the service user, mode 0600. The plugin always expects
+`~/.config/eidolon/secrets/fluxer-meli-bot.key`, even for another bot such as
+`Sir_Knight`. At startup the service uses that token to learn its own bot ID
+from `GET /api/v1/users/@me`. If the lookup fails, the service won't start,
+even in REST-only mode. Never copy the token into the plugin, pass it on the
+command line or print it. Check only its metadata:
 
 ```bash
 command -v eidolon curl jq
@@ -132,9 +136,10 @@ curl --noproxy '*' -fsS http://127.0.0.1:8098/health | jq -e 'select(.service ==
 Expect nine vouched tools, nine manifests and a healthy service. Readiness
 checks the loopback listener, not the gateway. On the host `gateway_enabled`
 and `gateway_connected` should both be true after the gateway sends `READY`.
-In REST-only mode both should be false. In a new session, `fluxer_status {}`
-reports connection errors and `fluxer_threads {}` should show no bindings on
-a first install. For an already running session, refresh its tools with
+In REST-only mode both should be false. In a new session, check that the
+`bot_id` reported by `fluxer_status {}` matches the intended bot account.
+`fluxer_threads {}` should show no bindings on a first install. For an
+already running session, refresh its tools with
 `eidolon door reload-tools <session-id>`.
 
 **Live use, not part of verification:** with permission to publish, get the

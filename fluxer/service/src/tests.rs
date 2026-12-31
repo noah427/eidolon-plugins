@@ -1,6 +1,5 @@
 //! No network account, live journal or registered session is used here.
 use super::*;
-use crate::fluxer::BOT;
 use axum::{
     body::Bytes,
     http::{Method, Uri},
@@ -14,6 +13,9 @@ use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{Message, protocol::Role},
 };
+
+const MELI: &str = "1588086556147580933";
+const KNIGHT: &str = "1588117861354700800";
 
 async fn serve(router: Router) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -31,10 +33,16 @@ struct Fixture {
 
 impl Fixture {
     async fn new(enabled: bool, responses: Vec<Response>) -> Self {
+        Self::with_bot(enabled, MELI, responses).await
+    }
+
+    async fn with_bot(enabled: bool, bot_id: &str, responses: Vec<Response>) -> Self {
         let root = tempdir().unwrap();
         let path = root.path();
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
+        let mut queue = VecDeque::from(responses);
+        queue.push_front(reply(json!({"id":bot_id})));
+        let queue = Arc::new(Mutex::new(queue));
         let wire = calls.clone();
         let origin = serve(Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap, bytes: Bytes| {
             let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -66,8 +74,14 @@ esac
         )
         .unwrap();
         fs::write(path.join("delta"), "").unwrap();
+        let api = Api::fake(origin.clone()).await.unwrap();
+        // Assert the one startup request separately from the verb under test.
+        assert_eq!(
+            calls.lock().unwrap().pop().unwrap(),
+            json!({"method":"GET", "uri":"/api/v1/users/@me", "auth":"Bot fake-test-key", "body":null})
+        );
         let app = Arc::new(App {
-            api: Api::fake(origin.clone()),
+            api,
             host: Host {
                 cli,
                 sessions: path.into(),
@@ -115,8 +129,8 @@ esac
     }
 }
 
-fn thread() -> Value {
-    json!({"id":"345","type":11,"guild_id":GUILD,"parent_id":FORUM,"owner_id":BOT})
+fn thread(owner: &str) -> Value {
+    json!({"id":"345","type":11,"guild_id":GUILD,"parent_id":FORUM,"owner_id":owner})
 }
 fn event() -> Value {
     json!({"id":"456","type":0,"channel_id":"345","guild_id":GUILD,"channel_type":11,
@@ -138,6 +152,45 @@ fn token_must_be_private_and_not_a_link() {
     let link = tmp.path().join("link");
     std::os::unix::fs::symlink(&key, &link).unwrap();
     assert!(token(&link).is_err());
+}
+
+#[tokio::test]
+async fn startup_requires_a_valid_bot_id_and_keeps_errors_private() {
+    for (status, body, reason) in [
+        (StatusCode::UNAUTHORIZED, json!({"error":"private"}), "401"),
+        (StatusCode::OK, json!({"id":"private"}), "invalid bot id"),
+        (StatusCode::OK, json!({}), "invalid bot id"),
+    ] {
+        let origin =
+            serve(Router::new().route("/api/v1/users/@me", get((status, Json(body))))).await;
+        let Err(error) = Api::fake(origin).await else {
+            panic!("started without a bot identity");
+        };
+        let error = format!("{error:#}");
+        assert!(error.contains("/api/v1/users/@me") && error.contains(reason));
+        assert!(!error.contains("fake-test-key") && !error.contains("private"));
+    }
+}
+
+#[tokio::test]
+async fn token_identity_controls_status_and_thread_ownership() {
+    let f = Fixture::with_bot(
+        true,
+        KNIGHT,
+        vec![
+            reply(thread(KNIGHT)),
+            reply(thread(KNIGHT)),
+            reply(thread(MELI)),
+            reply(thread(MELI)),
+        ],
+    )
+    .await;
+    let status = f.app.dispatch("status", &json!({})).await.unwrap();
+    assert_eq!(status["bot_id"], KNIGHT);
+    assert_eq!(f.app.api.open("mine").await.unwrap(), "345");
+    f.app.api.verify("345").await.unwrap();
+    assert!(f.app.api.open("other").await.is_err());
+    assert!(f.app.api.verify("345").await.is_err());
 }
 
 #[tokio::test]
@@ -167,6 +220,7 @@ async fn health_is_public_but_calls_require_auth_and_writes_require_opt_in() {
         .json()
         .await
         .unwrap();
+    assert_eq!(status["result"]["bot_id"], MELI);
     assert_eq!(status["result"]["bound_threads"], 0);
     assert!(!status.to_string().contains("fake-test-key"));
     for method in ["wait", "open_thread", "post", "close_thread"] {
@@ -189,10 +243,10 @@ async fn rest_discovery_search_and_history_are_scoped_paged_and_redacted() {
         false,
         vec![
             reply(json!([{"id":FORUM,"type":15,"name":"sessions"}])),
-            reply(json!({"threads":[thread()]})),
+            reply(json!({"threads":[thread(MELI)]})),
             reply(json!({"indexing":true})),
             reply(json!({"messages":[msg],"total":1,"page":2,"hits_per_page":1})),
-            reply(thread()),
+            reply(thread(MELI)),
             reply(json!([msg])),
             reply(json!({"id":"999","guild_id":"other"})),
         ],
@@ -255,7 +309,7 @@ async fn rest_discovery_search_and_history_are_scoped_paged_and_redacted() {
 
 #[tokio::test]
 async fn open_starts_at_the_log_head_and_close_never_deletes() {
-    let f = Fixture::new(true, vec![reply(thread()), reply(json!({"id":"777"}))]).await;
+    let f = Fixture::new(true, vec![reply(thread(MELI)), reply(json!({"id":"777"}))]).await;
     for id in ["channel", "../123", "--config", "bad", ""] {
         assert!(
             f.app
@@ -331,7 +385,7 @@ async fn log_only_forwards_text_and_restarts_at_the_failed_chunk() {
 
 #[tokio::test]
 async fn only_verified_session_posts_may_relay() {
-    let mut other = thread();
+    let mut other = thread(MELI);
     other["parent_id"] = json!("222");
     let f = Fixture::new(true, vec![reply(other.clone()), reply(other)]).await;
     assert!(f.app.api.verify("345").await.is_err());
@@ -342,7 +396,7 @@ async fn only_verified_session_posts_may_relay() {
         ("guild_id", json!("999")),
         ("flags", json!(2)),
         ("type", json!(7)),
-        ("author", json!({"id":BOT})),
+        ("author", json!({"id":f.app.api.bot_id})),
         ("author", json!({"id":"imposter"})),
         ("author", json!({"id":OPERATOR,"bot":true})),
     ] {
@@ -390,6 +444,7 @@ fn msg(v: Value) -> Message {
 
 async fn start_gateway(
     app: Arc<App>,
+    ready_id: &str,
 ) -> (
     Socket,
     mpsc::Receiver<Value>,
@@ -412,7 +467,7 @@ async fn start_gateway(
     assert_eq!(ident["d"]["token"], "fake-test-key");
     server
         .send(msg(
-            json!({"op":0,"t":"READY","s":1,"d":{"session_id":"abc","user":{"id":BOT}}}),
+            json!({"op":0,"t":"READY","s":1,"d":{"session_id":"abc","user":{"id":ready_id}}}),
         ))
         .await
         .unwrap();
@@ -427,14 +482,67 @@ async fn create(server: &mut Socket, seq: usize, data: Value) {
 }
 
 #[tokio::test]
+async fn gateway_refuses_ready_for_another_account() {
+    let f = Fixture::with_bot(true, KNIGHT, vec![]).await;
+    f.app.gateway.lock().unwrap().connected = false;
+    let (_server, _rx, task) = start_gateway(f.app.clone(), MELI).await;
+    let error = timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.to_string(), "unexpected gateway account");
+    assert!(!f.app.gateway.lock().unwrap().connected);
+}
+
+#[tokio::test]
+async fn gateway_accepts_resolved_account_and_checks_thread_delete_owner() {
+    let f = Fixture::with_bot(true, KNIGHT, vec![]).await;
+    f.bind();
+    f.app.gateway.lock().unwrap().connected = false;
+    let (mut server, mut rx, task) = start_gateway(f.app.clone(), KNIGHT).await;
+    let delete = |seq, owner| msg(json!({"op":0,"t":"THREAD_DELETE","s":seq,"d":thread(owner)}));
+    server.send(delete(2, MELI)).await.unwrap();
+    create(&mut server, 3, event()).await;
+    // The operator event after the foreign delete must still be delivered.
+    assert_eq!(
+        timeout(Duration::from_secs(2), rx.recv()).await.unwrap(),
+        Some(event())
+    );
+    assert!(f.app.gateway.lock().unwrap().connected);
+    server.send(delete(4, KNIGHT)).await.unwrap();
+    server.send(msg(json!({"op":7}))).await.unwrap();
+    assert!(task.await.unwrap().is_err());
+    assert!(f.app.bindings.snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn ownerless_thread_delete_requires_prior_verification() {
+    for verified in [false, true] {
+        let f = Fixture::with_bot(true, KNIGHT, vec![]).await;
+        f.bind();
+        f.app.bindings.runtime("345", |b| b.verified = verified);
+        let (mut server, _rx, task) = start_gateway(f.app.clone(), KNIGHT).await;
+        let data = json!({"id":"345","guild_id":GUILD,"parent_id":FORUM});
+        server
+            .send(msg(json!({"op":0,"t":"THREAD_DELETE","s":2,"d":data})))
+            .await
+            .unwrap();
+        server.send(msg(json!({"op":7}))).await.unwrap();
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(f.app.bindings.snapshot().is_empty(), verified);
+    }
+}
+
+#[tokio::test]
 async fn gateway_identifies_heartbeats_and_routes_only_bound_messages() {
     let f = Fixture::new(true, vec![]).await;
     f.bind();
-    let (mut server, mut rx, task) = start_gateway(f.app.clone()).await;
+    let (mut server, mut rx, task) = start_gateway(f.app.clone(), MELI).await;
     let mut unbound = event();
     unbound["channel_id"] = json!("888");
     let mut own = event();
-    own["author"]["id"] = json!(BOT);
+    own["author"]["id"] = json!(f.app.api.bot_id);
     for (i, data) in [own, unbound, event()].into_iter().enumerate() {
         create(&mut server, 2 + i, data).await;
     }
@@ -457,8 +565,8 @@ async fn gateway_identifies_heartbeats_and_routes_only_bound_messages() {
 
 #[tokio::test]
 async fn wait_filters_unbound_gateway_messages_and_returns_only_a_summary() {
-    let f = Fixture::new(true, vec![]).await;
-    let (mut server, mut relay, _task) = start_gateway(f.app.clone()).await;
+    let f = Fixture::with_bot(true, KNIGHT, vec![]).await;
+    let (mut server, mut relay, _task) = start_gateway(f.app.clone(), KNIGHT).await;
     let args = json!({"channel_id":"345", "author_id":"222", "contains":"HÉllo", "mentions":"123",
         "mentions_me":true,"reply_to":"42","has":"image","from_bots":false,"after":"999","timeout_s":2});
     let mut wait = std::pin::pin!(f.app.dispatch("wait", &args));
@@ -466,7 +574,7 @@ async fn wait_filters_unbound_gateway_messages_and_returns_only_a_summary() {
     assert!(futures::poll!(&mut wait).is_pending());
     let good = json!({"id":"2000","guild_id":GUILD,"channel_id":"345","channel_type":0,
         "timestamp":"now","author":{"id":"222","username":"test"},"content":"Oh, héLLo!",
-        "mentions":[{"id":"123"},{"id":BOT}],"message_reference":{"message_id":"42"},
+        "mentions":[{"id":"123"},{"id":KNIGHT}],"message_reference":{"message_id":"42"},
         "attachments":[{"filename":"a.png","content_type":"image/png","size":17,"url":"signed-secret"}]});
     for (i, (key, value)) in [
         ("guild_id", json!("777")),
@@ -474,8 +582,8 @@ async fn wait_filters_unbound_gateway_messages_and_returns_only_a_summary() {
         ("author", json!({"id":"555"})),
         ("author", json!({"id":"222","bot":true})),
         ("content", json!("not here")),
-        ("mentions", json!([{"id":BOT}])),
-        ("mentions", json!([{"id":"123"}])),
+        ("mentions", json!([{"id":KNIGHT}])),
+        ("mentions", json!([{"id":"123"},{"id":MELI}])),
         ("message_reference", json!({"message_id":"41"})),
         ("attachments", json!([{"content_type":"text/plain"}])),
         ("id", json!("999")),
@@ -506,21 +614,21 @@ async fn wait_filters_unbound_gateway_messages_and_returns_only_a_summary() {
 
 #[tokio::test]
 async fn wait_broadcasts_to_independent_readers_and_replays_only_after_a_numeric_id() {
-    let f = Fixture::new(true, vec![]).await;
-    let (mut server, _rx, _task) = start_gateway(f.app.clone()).await;
+    let f = Fixture::with_bot(true, KNIGHT, vec![]).await;
+    let (mut server, _rx, _task) = start_gateway(f.app.clone(), KNIGHT).await;
     let any = json!({"timeout_s":2});
-    let own = json!({"author_id":BOT,"timeout_s":2});
+    let own = json!({"author_id":KNIGHT,"from_bots":true,"timeout_s":2});
     let mut default_wait = std::pin::pin!(f.app.dispatch("wait", &any));
     let mut self_wait = std::pin::pin!(f.app.dispatch("wait", &own));
     assert!(futures::poll!(&mut default_wait).is_pending());
     assert!(futures::poll!(&mut self_wait).is_pending());
     let mut e = event();
-    e["author"] = json!({"id":BOT,"bot":true});
+    e["author"] = json!({"id":KNIGHT});
     e["id"] = json!("999");
     create(&mut server, 2, e.clone()).await;
     assert_eq!(self_wait.await.unwrap()["message"]["id"], "999");
     e["id"] = json!("1000");
-    e["author"] = json!({"id":"888","bot":true});
+    e["author"] = json!({"id":MELI,"bot":true});
     e["attachments"] = json!([{"content_type":"text/plain"}]);
     create(&mut server, 3, e).await;
     assert_eq!(default_wait.await.unwrap()["message"]["id"], "1000");
@@ -547,7 +655,7 @@ async fn wait_broadcasts_to_independent_readers_and_replays_only_after_a_numeric
 #[tokio::test]
 async fn wait_without_after_ignores_buffer_and_redelivery_then_times_out() {
     let f = Fixture::new(true, vec![]).await;
-    let (mut server, _rx, _task) = start_gateway(f.app.clone()).await;
+    let (mut server, _rx, _task) = start_gateway(f.app.clone(), MELI).await;
     create(&mut server, 2, event()).await;
     let args = json!({"after":"455", "timeout_s":2});
     assert_eq!(
@@ -620,7 +728,7 @@ async fn wait_rejects_invalid_filters_and_disconnected_gateway() {
             "{args}"
         );
     }
-    let (mut server, _rx, _task) = start_gateway(f.app.clone()).await;
+    let (mut server, _rx, _task) = start_gateway(f.app.clone(), MELI).await;
     let args = json!({"timeout_s":2});
     let mut wait = std::pin::pin!(f.app.dispatch("wait", &args));
     assert!(futures::poll!(&mut wait).is_pending());
