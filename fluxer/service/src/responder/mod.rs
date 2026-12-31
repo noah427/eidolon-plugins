@@ -103,6 +103,7 @@ pub struct Responder {
 struct Runner {
     app: Arc<App>,
     agent: Agent,
+    backlog: usize,
     typing_interval: Duration,
     slots: Semaphore,
     _lock: File,
@@ -152,6 +153,11 @@ impl Responder {
             .to_str()
             .and_then(|s| s.parse().ok())
             .context("EIDOLON_FLUXER_TYPING_INTERVAL_S must be a nonnegative integer")?;
+        let backlog = get("EIDOLON_FLUXER_BACKLOG")
+            .unwrap_or_else(|| "20".into())
+            .to_str()
+            .and_then(|s| s.parse().ok())
+            .context("EIDOLON_FLUXER_BACKLOG must be a nonnegative integer")?;
         let agent = Agent::configured(get)?;
         private_dir(&root)?;
         let lock = File::open(&root)?;
@@ -172,6 +178,7 @@ impl Responder {
             runner: Arc::new(Runner {
                 app,
                 agent,
+                backlog,
                 typing_interval: Duration::from_secs(typing_seconds),
                 slots: Semaphore::new(1),
                 _lock: lock,
@@ -256,7 +263,8 @@ impl Runner {
         // A turn and its durable Post job share one ticker. Dropping the set
         // also cancels it on a storage error or when the worker is aborted.
         let mut ticker = JoinSet::new();
-        while let Some(job) = access(inbox, |s| s.next()).await? {
+        let backlog = self.backlog;
+        while let Some(job) = access(inbox, move |s| s.next(backlog)).await? {
             match job {
                 Job::Turn { wake, prompt } => {
                     let turn = {

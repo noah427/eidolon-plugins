@@ -35,6 +35,16 @@ impl Fixture {
         assert!(relay.recv().await.is_none());
     }
 
+    fn prompt_rows(&self, command: &str, omitted: bool) -> Vec<Value> {
+        let argv = self.file(&format!("state/345/{command}.argv"));
+        let prompt = argv.split_terminator('\0').next_back().unwrap();
+        let mut rows = prompt.lines().skip(1);
+        if omitted {
+            assert_eq!(rows.next(), Some("[older lines omitted]"));
+        }
+        rows.map(|s| serde_json::from_str(s).unwrap()).collect()
+    }
+
     fn transcript(&self, channel: &str) -> Vec<Value> {
         let path = format!("state/{channel}/transcript.jsonl");
         assert_eq!(
@@ -80,6 +90,7 @@ async fn responder_requires_both_switches_and_otherwise_ignores_config() {
         vec![("RESPOND", "yes")],
         vec![("RESPOND", "1"), ("TURN_TIMEOUT_S", "0")],
         vec![("RESPOND", "1"), ("TYPING_INTERVAL_S", "-1")],
+        vec![("RESPOND", "1"), ("BACKLOG", "-1")],
         vec![("RESPOND", "1"), ("PERSONA", "x"), ("SPINE", "y")],
     ] {
         assert!(f.respond(&bad).is_err());
@@ -263,6 +274,8 @@ async fn mention_then_reply_resume_one_session_with_new_backlog_even_across_rest
     );
     assert!(!prompt.contains("canned answer") && !prompt.contains("ping"));
     let rows = f.transcript("345");
+    assert_eq!(f.prompt_rows("run", false), rows[..2]);
+    assert_eq!(f.prompt_rows("resume", false).len(), 2);
     assert_eq!(rows.len(), 6);
     let first = rows.iter().find(|r| r["id"] == "89").unwrap();
     assert_eq!(first["reply_to"], "2");
@@ -317,6 +330,79 @@ async fn dm_runs_persona_and_retries_only_failed_utf16_chunk() {
     assert_eq!(wire[1]["body"]["content"], "tail");
     assert_eq!(wire[1]["body"]["nonce"], "8-1");
     assert_eq!(wire[1], wire[2]);
+}
+
+#[tokio::test]
+async fn default_backlog_keeps_twenty_lines_through_the_wake() {
+    let f = Fixture::with_bot(true, KNIGHT, vec![]).await;
+    fs::write(f.root.path().join("reply"), "").unwrap();
+    let mut events: Vec<_> = (1..25).map(|n| chat(&n.to_string(), "chat")).collect();
+    events.extend([bot_ping("25"), chat("26", "later")]);
+    f.batch(events, &[]).await;
+    let all = f.transcript("345");
+    assert_eq!(all.len(), 26);
+    assert_eq!(f.prompt_rows("run", true), all[5..25]);
+}
+
+#[tokio::test]
+async fn channel_backlog_overrides_the_environment_at_prompt_time() {
+    let f = Fixture::with_bot(true, KNIGHT, vec![]).await;
+    fs::write(f.root.path().join("reply"), "").unwrap();
+    let mut responder = f
+        .respond(&[
+            ("RESPOND", "1"),
+            ("TYPING_INTERVAL_S", "0"),
+            ("BACKLOG", "1"),
+        ])
+        .unwrap()
+        .unwrap();
+    responder.record(&chat("1", "old")).await.unwrap();
+    responder.record(&chat("2", "new")).await.unwrap();
+    // The channel is already open. No restart should be needed.
+    fs::write(f.root.path().join("state/345/backlog"), "2\n").unwrap();
+    responder.record(&mention("3")).await.unwrap();
+    responder.join().await;
+    assert_eq!(f.prompt_rows("run", true), f.transcript("345")[1..]);
+}
+
+#[tokio::test]
+async fn invalid_channel_backlog_falls_back_to_the_service_limit() {
+    let f = Fixture::with_bot(true, KNIGHT, vec![]).await;
+    fs::write(f.root.path().join("reply"), "").unwrap();
+    f.batch(vec![chat("1", "old")], &[]).await;
+    fs::write(f.root.path().join("state/345/backlog"), "1\n3\n").unwrap();
+    f.batch(vec![chat("2", "new"), mention("3")], &[("BACKLOG", "2")])
+        .await;
+    assert_eq!(f.prompt_rows("run", true), f.transcript("345")[1..]);
+}
+
+#[tokio::test]
+async fn zero_backlog_keeps_only_the_wake_and_marks_only_real_omissions() {
+    let f = Fixture::with_bot(true, KNIGHT, vec![]).await;
+    fs::write(f.root.path().join("reply"), "").unwrap();
+    f.batch(
+        vec![chat("1", "old"), mention("2"), mention("3")],
+        &[("BACKLOG", "0")],
+    )
+    .await;
+    let all = f.transcript("345");
+    assert_eq!(f.prompt_rows("run", true), all[1..2]);
+    assert_eq!(f.prompt_rows("resume", false), all[2..]);
+}
+
+#[tokio::test]
+async fn byte_seek_past_only_our_answer_keeps_the_huge_wake_without_a_marker() {
+    let f = Fixture::with_bot(true, KNIGHT, vec![reply(json!({"id":"89"}))]).await;
+    fs::write(f.root.path().join("reply"), "answer").unwrap();
+    f.batch(vec![mention("1")], &[]).await;
+    let mut wake = mention("2");
+    wake["content"] = json!("雪".repeat(50_000));
+    fs::write(f.root.path().join("reply"), "").unwrap();
+    f.batch(vec![wake], &[("BACKLOG", "1")]).await;
+    let rows = f.prompt_rows("resume", false);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], "2");
+    assert_eq!(rows[0]["text"], "雪".repeat(15_000) + " [truncated]");
 }
 
 #[tokio::test]

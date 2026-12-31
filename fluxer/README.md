@@ -208,6 +208,15 @@ posted or the turn fails. A failed typing request doesn't interrupt the turn.
 | `EIDOLON_FLUXER_GUILD` | Guild ID for the responder only; default `1588078072110776320`. Does not retarget the forum relay, reads or waits. |
 | `EIDOLON_FLUXER_TURN_TIMEOUT_S` | Positive integer seconds per turn, default `600`. |
 | `EIDOLON_FLUXER_TYPING_INTERVAL_S` | Integer seconds between typing indicators, default `8`. Set `0` to disable them. |
+| `EIDOLON_FLUXER_BACKLOG` | Maximum new chat lines per wake prompt, including the wake itself (default `20`). Set `0` for the wake alone. |
+
+To override that limit for one channel, put a single nonnegative integer in
+`<state>/<channel-id>/backlog`. The responder reads it when building each
+prompt and uses the service setting if the file is missing or invalid. It
+includes the newest messages since the previous wake, excluding its own
+answers. Size limits can shorten the window further. `[older lines omitted]`
+appears only if earlier messages were left out. This limits the chat added to
+each prompt, not the resumed session's history.
 
 Under the state directory, `<channel-id>/` is that session's `XDG_DATA_HOME`.
 It contains `eidolon/sessions/*.eid`, **`transcript.jsonl` (0600), including
