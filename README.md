@@ -24,7 +24,7 @@ reader at upstream would fetch a tree that is not this one.
 All need eidolon with the plugin runtime (upstream `master`); `jev` also needs workflows.
 
 The table above names four of them with their verbs spelled out. The tree also carries
-[`claude/`](claude/), [`godot/`](godot/), [`hyprland/`](hyprland/), [`librewolf/`](librewolf/)
+[`claude/`](claude/), [`fluxer/`](fluxer/), [`godot/`](godot/), [`hyprland/`](hyprland/), [`librewolf/`](librewolf/)
 and [`websearch/`](websearch/) — each with its own README and install line — plus the
 [`libs/`](libs/) tier for shared library declarations.
 

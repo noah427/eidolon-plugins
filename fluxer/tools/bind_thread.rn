@@ -1,0 +1,42 @@
+pub fn manifest() {
+    #{
+        name: "fluxer_bind_thread",
+        description: "Attach a host Eidolon session to an EXISTING type 11 Fluxer guild thread. All human chat and direct guarded bot mentions can wake it. Only the pinned operator can run /commands. Publishes new assistant text and command replies to everyone in the thread via a bot-managed webhook on its parent. Use only with the operator's consent and a session safe for untrusted chat. No historical replies are sent.",
+        approval: "mutating",
+        input_schema: #{
+            "type": "object",
+            "properties": #{
+                "thread_id": #{ "type": "string", "description": "Existing type 11 thread ID from fluxer_channels, not its parent channel." },
+                "label": #{ "type": "string", "minLength": 1, "maxLength": 80, "description": "Public webhook username, defaults to Eidolon." },
+                "session_id": #{ "type": "string", "description": "Exact numeric session ID from peers, not a label or channel." },
+            },
+            "required": ["thread_id", "session_id"],
+            "additionalProperties": false,
+        },
+    }
+}
+
+pub async fn call(input) {
+    let body = json::to_string(#{ "method": "bind_thread", "args": input })?;
+    let sent = match eidolon::api_request(service(), "POST", "/call", Some(body)).await {
+        Ok(r) => r,
+        Err(e) => return Err(`Fluxer bridge unavailable; check \`eidolon plugins service status fluxer\` and the plugin README: ${e}`),
+    };
+    let reply = json::from_string(sent)?;
+    if reply.status != 200 {
+        return Err(`Fluxer bridge HTTP ${reply.status}; check the token and service`);
+    }
+    let out = json::from_string(reply.body)?;
+    if out.ok { Ok(out.result) } else { Err(out.error) }
+}
+
+// Each verb compiles on its own. No caller-supplied host, path or credential.
+fn service() {
+    #{
+        name: "fluxer",
+        base_url: "http://127.0.0.1:8098",
+        token_file: "~/.config/eidolon/secrets/fluxer-meli-bot.key",
+        auth: #{ header: "Authorization", prefix: "Bearer " },
+        timeout_s: 150,
+    }
+}
