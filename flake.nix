@@ -20,6 +20,7 @@
         librewolf = pkgs.callPackage ./librewolf/package.nix { };
         claude = pkgs.callPackage ./claude/package.nix { };
         godot = pkgs.callPackage ./godot/package.nix { };
+        fluxer = pkgs.callPackage ./fluxer/package.nix { };
         default = browser;
       });
 

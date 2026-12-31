@@ -20,6 +20,7 @@ rustPlatform.buildRustPackage {
       ../Cargo.toml
       ../Cargo.lock
       ./service
+      ../fluxer/service
       # The workspace has more than one member; cargo loads every member's
       # manifest, so each package's source has to carry all of them.
       ../browser/service

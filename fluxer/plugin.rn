@@ -1,0 +1,16 @@
+pub fn manifest() {
+    #{
+        name: "fluxer",
+        version: "0.1.0",
+        description: "Search and read Fluxer guild chat on chat.mnemx.ai. With the gateway enabled, bind sessions forum posts to Eidolon sessions: operator messages and photos in, new assistant text out.",
+        service: #{
+            command: "eidolon-fluxer",
+            readiness: #{ port: 8098, health: "/health" },
+            ready_timeout_s: 30,
+        },
+        claims: #{
+            tools: ["status", "channels", "history", "search", "threads", "open_thread", "post", "close_thread"],
+            grants: ["file:~/.config/eidolon/secrets/fluxer-meli-bot.key"],
+        },
+    }
+}
