@@ -1,6 +1,7 @@
 //! No network account, live journal or registered session is used here.
 mod commands;
 mod responses;
+mod threads;
 
 use super::*;
 use axum::{
@@ -127,18 +128,7 @@ esac
         self.app
             .bindings
             .commit(|map| {
-                map.insert(
-                    "345".into(),
-                    Binding {
-                        session_id: "123".into(),
-                        label: "fixture".into(),
-                        after: 8,
-                        part: 0,
-                        verified: true,
-                        inbound_error: None,
-                        outbound_error: None,
-                    },
-                );
+                map.insert("345".into(), Binding::new("123", "fixture", 8, None));
                 Ok(())
             })
             .unwrap();
@@ -243,7 +233,7 @@ async fn health_is_public_but_calls_require_auth_and_writes_require_opt_in() {
     assert_eq!(status["result"]["bot_id"], MELI);
     assert_eq!(status["result"]["bound_threads"], 0);
     assert!(!status.to_string().contains("fake-test-key"));
-    for method in ["wait", "open_thread", "post", "close_thread"] {
+    for method in ["wait", "open_thread", "bind_thread", "post", "close_thread"] {
         assert!(
             f.app
                 .dispatch(method, &json!({}))
@@ -410,6 +400,7 @@ async fn only_verified_session_posts_may_relay() {
     let f = Fixture::new(true, vec![reply(other.clone()), reply(other)]).await;
     assert!(f.app.api.verify("345").await.is_err());
     assert!(f.app.api.open("bad").await.is_err());
+    f.bind();
     for (key, bad) in [
         ("channel_type", json!(0)),
         ("webhook_id", json!("5")),
@@ -422,7 +413,7 @@ async fn only_verified_session_posts_may_relay() {
     ] {
         let mut e = event();
         e[key] = bad;
-        assert!(!relay::eligible(&e));
+        assert!(relay::eligible(&f.app, &e).is_none());
     }
 }
 
@@ -437,8 +428,9 @@ async fn photos_use_local_ids_and_send_once_as_operator_over_stdin() {
         {"id":"13","content_type":"image/jpeg","url":"http://127.0.0.1:8098/private"},
         {"id":"14","content_type":"image/png","url":format!("{}/api/v1/users/@me", f.origin)},
     ]);
-    tx.send(e.clone()).await.unwrap();
-    tx.send(e).await.unwrap();
+    let instance = f.app.bindings.active("345").unwrap().instance;
+    tx.send((instance.clone(), e.clone())).await.unwrap();
+    tx.send((instance, e)).await.unwrap();
     drop(tx);
     relay::inbound(f.app.clone(), rx).await;
     assert_eq!(
@@ -467,7 +459,7 @@ async fn start_gateway(
     ready_id: &str,
 ) -> (
     Socket,
-    mpsc::Receiver<Value>,
+    mpsc::Receiver<relay::Inbound>,
     tokio::task::JoinHandle<Result<()>>,
 ) {
     start_gateway_with_responder(app, ready_id, None).await
@@ -479,7 +471,7 @@ async fn start_gateway_with_responder(
     mut responder: Option<responder::Responder>,
 ) -> (
     Socket,
-    mpsc::Receiver<Value>,
+    mpsc::Receiver<relay::Inbound>,
     tokio::task::JoinHandle<Result<()>>,
 ) {
     let (client, server) = tokio::io::duplex(8192);
@@ -549,7 +541,10 @@ async fn gateway_accepts_resolved_account_and_checks_thread_delete_owner() {
     create(&mut server, 3, event()).await;
     // The operator event after the foreign delete must still be delivered.
     assert_eq!(
-        timeout(Duration::from_secs(2), rx.recv()).await.unwrap(),
+        timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .map(|(_, e)| e),
         Some(event())
     );
     assert!(f.app.gateway.lock().unwrap().connected);
@@ -564,7 +559,10 @@ async fn ownerless_thread_delete_requires_prior_verification() {
     for verified in [false, true] {
         let f = Fixture::with_bot(true, KNIGHT, vec![]).await;
         f.bind();
-        f.app.bindings.runtime("345", |b| b.verified = verified);
+        let instance = f.app.bindings.active("345").unwrap().instance;
+        f.app
+            .bindings
+            .runtime("345", &instance, |b| b.verified = verified);
         let (mut server, _rx, task) = start_gateway(f.app.clone(), KNIGHT).await;
         let data = json!({"id":"345","guild_id":GUILD,"parent_id":FORUM});
         server
@@ -602,7 +600,7 @@ async fn gateway_identifies_heartbeats_and_routes_only_bound_messages() {
     server.send(msg(json!({"op":11}))).await.unwrap();
     server.send(msg(json!({"op":7}))).await.unwrap();
     assert!(task.await.unwrap().is_err());
-    assert_eq!(rx.recv().await.unwrap(), event());
+    assert_eq!(rx.recv().await.unwrap().1, event());
     assert!(rx.recv().await.is_none());
 }
 

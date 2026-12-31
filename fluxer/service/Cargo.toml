@@ -1,7 +1,7 @@
 [package]
 name = "eidolon-fluxer"
 version = "0.1.0"
-description = "Bind Fluxer forum threads to live Eidolon sessions"
+description = "Bind Fluxer guild threads to live Eidolon sessions"
 edition.workspace = true
 license.workspace = true
 

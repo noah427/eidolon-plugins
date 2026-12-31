@@ -175,20 +175,16 @@ impl Host {
         })
     }
 
-    pub async fn send(&self, session: &str, text: &str) -> Result<()> {
+    pub async fn send(&self, session: &str, text: &str, operator: bool) -> Result<()> {
         ensure!(is_id(session), "invalid session id");
         timeout(Duration::from_secs(20), async {
-            let mut child = Command::new(&self.cli)
-                .args([
-                    "send",
-                    "--from",
-                    "fluxer",
-                    "--operator",
-                    "--wake",
-                    "--json",
-                    session,
-                    "-",
-                ])
+            let mut cmd = Command::new(&self.cli);
+            cmd.args(["send", "--from", "fluxer"]);
+            if operator {
+                cmd.arg("--operator");
+            }
+            let mut child = cmd
+                .args(["--wake", "--json", session, "-"])
                 .kill_on_drop(true)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

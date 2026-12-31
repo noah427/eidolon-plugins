@@ -2,14 +2,14 @@ pub fn manifest() {
     #{
         name: "fluxer",
         version: "0.1.0",
-        description: "Search and read Fluxer guild chat on chat.mnemx.ai. With the gateway enabled, wait for filtered messages or bind sessions forum posts to Eidolon sessions: operator chat and photos in, new assistant text out. The pinned operator can also control the bound session with slash commands; replies are public. An opt-in responder answers channel mentions, replies and DMs.",
+        description: "Search and read Fluxer guild chat on chat.mnemx.ai. With the gateway enabled, wait for filtered messages or publish a session’s new assistant text to a thread: open an operator-only sessions forum post, or attach to an existing guild thread where anyone can wake the session and it speaks via webhook. The pinned operator can also control the bound session with slash commands; replies are public. An opt-in responder answers channel mentions, replies and DMs.",
         service: #{
             command: "eidolon-fluxer",
             readiness: #{ port: 8098, health: "/health" },
             ready_timeout_s: 30,
         },
         claims: #{
-            tools: ["status", "channels", "history", "search", "threads", "wait", "open_thread", "post", "close_thread"],
+            tools: ["status", "channels", "history", "search", "threads", "wait", "open_thread", "bind_thread", "post", "close_thread"],
             grants: ["file:~/.config/eidolon/secrets/fluxer-meli-bot.key"],
         },
     }

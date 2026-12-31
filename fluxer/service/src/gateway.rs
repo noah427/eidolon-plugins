@@ -69,7 +69,7 @@ impl Session {
     async fn dispatch(
         &mut self,
         app: &App,
-        tx: &mpsc::Sender<Value>,
+        tx: &mpsc::Sender<relay::Inbound>,
         responder: Option<&mut Responder>,
         frame: &mut Value,
     ) -> Result<()> {
@@ -104,33 +104,35 @@ impl Session {
                 if data["guild_id"] == GUILD {
                     // Neither the operator inbox nor a waiting model should
                     // receive a bound slash command as a chat message.
-                    let bound = relay::eligible(&data)
-                        && app
-                            .bindings
-                            .active(data["channel_id"].as_str().unwrap())
-                            .is_ok();
-                    if !bound || relay::command(&data).is_none() {
+                    let bound = relay::eligible(app, &data);
+                    if bound.is_none() || relay::command(&data).is_none() {
                         app.gateway.lock().unwrap().feed.push(&data);
                     }
-                    if bound {
+                    if let Some(binding) = bound {
                         // On overload, resume BEFORE this event rather than ack it.
-                        tx.try_send(data)
+                        tx.try_send((binding.instance, data))
                             .map_err(|_| anyhow::anyhow!("relay queue full"))?;
                     }
                 }
             }
-            Some("THREAD_DELETE")
-                if self.id.is_some() && data["parent_id"] == FORUM && data["guild_id"] == GUILD =>
-            {
-                // A partial delete may omit owner_id. In that case only trust
-                // a binding whose ownership this bot has already verified.
+            Some("THREAD_DELETE") if self.id.is_some() && data["guild_id"] == GUILD => {
                 if let Some(id) = data["id"].as_str()
-                    && let Some(binding) = app.bindings.snapshot().get(id)
-                    && data
-                        .get("owner_id")
-                        .map_or(binding.verified, |owner| owner == &app.api.bot_id)
+                    && let Some(binding) = app.bindings.get(id)
                 {
-                    app.bindings.close(id)?;
+                    let matches = match &binding.webhook {
+                        Some(hook) => binding.verified && data["parent_id"] == hook.parent_id,
+                        // A partial delete can omit owner_id. Only trust it
+                        // after verifying this bot's ownership of the post.
+                        None => {
+                            data["parent_id"] == FORUM
+                                && data
+                                    .get("owner_id")
+                                    .map_or(binding.verified, |owner| owner == &app.api.bot_id)
+                        }
+                    };
+                    if matches {
+                        app.bindings.close(id)?;
+                    }
                 }
             }
             _ => {}
@@ -191,7 +193,7 @@ async fn write<S: AsyncRead + AsyncWrite + Unpin>(
 
 pub async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
     app: &App,
-    tx: &mpsc::Sender<Value>,
+    tx: &mpsc::Sender<relay::Inbound>,
     session: &mut Session,
     mut responder: Option<&mut Responder>,
     mut ws: WebSocketStream<S>,

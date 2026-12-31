@@ -1,7 +1,7 @@
 pub fn manifest() {
     #{
         name: "fluxer_threads",
-        description: "List Fluxer thread IDs with their bound host session IDs, labels, verification and relay errors. Does not post.",
+        description: "List Fluxer thread IDs with their bound host session IDs, labels, delivery (operator-only bot or shared webhook), verification and relay errors. Does not post.",
         approval: "read_only",
         input_schema: #{
             "type": "object",

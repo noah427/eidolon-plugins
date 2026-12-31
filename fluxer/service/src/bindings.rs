@@ -2,10 +2,16 @@
 //! binding so a restart never implicitly means “start from the beginning”.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::PathBuf, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    fs::OpenOptions,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 use tempfile::NamedTempFile;
 
-use crate::fluxer::is_id;
+use crate::fluxer::{Webhook, is_id};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Binding {
@@ -14,14 +20,39 @@ pub struct Binding {
     pub after: u64,
     #[serde(default)]
     pub part: usize,
-    // A file is not proof of parentage. GET /channels/:id before relaying
-    // either way after restart. Only a verified create response skips that.
+    // Missing on operator-only sessions forum posts, including older stores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook: Option<Webhook>,
+    #[serde(default)]
+    pub last_wake_was_bot: bool,
+    // A thread can close and rebind while work is queued or in flight. Only
+    // clones from this incarnation may send, verify or advance its cursor.
+    #[serde(skip)]
+    pub instance: Arc<()>,
+    // Recheck the thread and its posting identity on each restart.
     #[serde(skip)]
     pub verified: bool,
     #[serde(skip)]
     pub inbound_error: Option<String>,
     #[serde(skip)]
     pub outbound_error: Option<String>,
+}
+
+impl Binding {
+    pub fn new(session: &str, label: &str, after: u64, webhook: Option<Webhook>) -> Self {
+        Self {
+            session_id: session.into(),
+            label: label.into(),
+            after,
+            part: 0,
+            webhook,
+            last_wake_was_bot: false,
+            instance: Arc::default(),
+            verified: true,
+            inbound_error: None,
+            outbound_error: None,
+        }
+    }
 }
 
 type Map = BTreeMap<String, Binding>;
@@ -32,8 +63,22 @@ pub struct Bindings {
 
 impl Bindings {
     pub fn load(file: PathBuf) -> Result<Self> {
-        let map: Map = match fs::read(&file) {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("invalid binding store")?,
+        let map: Map = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&file)
+        {
+            Ok(store) => {
+                let meta = store.metadata()?;
+                ensure!(
+                    meta.is_file()
+                        && meta.uid() == unsafe { libc::geteuid() }
+                        && meta.mode() & 0o077 == 0,
+                    "expected a private regular binding store owned by this user (chmod 600)"
+                );
+                serde_json::from_reader(store)
+                    .map_err(|_| anyhow::anyhow!("invalid binding store"))?
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
             Err(e) => return Err(e.into()),
         };
@@ -51,18 +96,35 @@ impl Bindings {
         self.map.lock().unwrap().clone()
     }
 
+    pub fn get(&self, id: &str) -> Option<Binding> {
+        self.map.lock().unwrap().get(id).cloned()
+    }
+
     pub fn active(&self, id: &str) -> Result<Binding> {
-        self.map
-            .lock()
-            .unwrap()
-            .get(id)
+        self.get(id)
             .filter(|b| b.verified)
-            .cloned()
             .context("thread not bound or not verified")
     }
 
-    pub fn runtime(&self, id: &str, update: impl FnOnce(&mut Binding)) {
-        if let Some(binding) = self.map.lock().unwrap().get_mut(id) {
+    pub fn contains_token(&self, text: &str) -> bool {
+        self.map
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|b| b.webhook.as_ref())
+            .any(|h| h.contains_token(text))
+    }
+
+    pub fn check_active(&self, id: &str, instance: &Arc<()>) -> Result<()> {
+        let binding = self.active(id)?;
+        ensure!(Arc::ptr_eq(&binding.instance, instance), "thread rebound");
+        Ok(())
+    }
+
+    pub fn runtime(&self, id: &str, instance: &Arc<()>, update: impl FnOnce(&mut Binding)) {
+        if let Some(binding) = self.map.lock().unwrap().get_mut(id)
+            && Arc::ptr_eq(&binding.instance, instance)
+        {
             update(binding);
         }
     }
@@ -78,6 +140,22 @@ impl Bindings {
             .context("cannot save binding store")?;
         *map = next;
         Ok(())
+    }
+
+    pub fn update(
+        &self,
+        id: &str,
+        instance: &Arc<()>,
+        update: impl FnOnce(&mut Binding),
+    ) -> Result<()> {
+        self.commit(|map| {
+            let binding = map
+                .get_mut(id)
+                .filter(|b| Arc::ptr_eq(&b.instance, instance))
+                .context("thread closed or rebound")?;
+            update(binding);
+            Ok(())
+        })
     }
 
     pub fn close(&self, thread: &str) -> Result<()> {

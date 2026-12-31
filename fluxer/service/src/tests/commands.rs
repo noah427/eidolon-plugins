@@ -9,8 +9,9 @@ fn message(id: usize, line: &str) -> Value {
 
 async fn inbound(f: &Fixture, events: Vec<Value>) {
     let (tx, rx) = mpsc::channel(events.len());
+    let instance = f.app.bindings.active("345").unwrap().instance;
     for e in events {
-        tx.send(e).await.unwrap();
+        tx.send((instance.clone(), e)).await.unwrap();
     }
     drop(tx);
     relay::inbound(f.app.clone(), rx).await;

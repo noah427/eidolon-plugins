@@ -100,8 +100,8 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8098").await?;
     let responder = responder::Responder::start(app.clone(), &home, |k| std::env::var_os(k))?;
     if enabled {
-        for id in app.bindings.snapshot().into_keys() {
-            relay::follow(app.clone(), id);
+        for (id, binding) in app.bindings.snapshot() {
+            relay::follow(app.clone(), id, binding.instance);
         }
         tokio::spawn(gateway::run(app.clone(), responder));
     }
@@ -152,6 +152,27 @@ async fn call(
 }
 
 impl App {
+    fn has_credential(&self, text: &str) -> bool {
+        text.contains(&self.api.token) || self.bindings.contains_token(text)
+    }
+
+    async fn post(
+        &self,
+        thread: &str,
+        binding: &Binding,
+        text: &str,
+        nonce: Option<&str>,
+    ) -> Result<String> {
+        self.bindings.check_active(thread, &binding.instance)?;
+        ensure!(!self.has_credential(text), "refusing credential in message");
+        let webhook = binding
+            .webhook
+            .as_ref()
+            .map(|hook| (hook, binding.label.as_str()));
+        let message = self.api.post_message(thread, text, nonce, webhook).await?;
+        Ok(message["id"].as_str().unwrap().to_owned())
+    }
+
     async fn dispatch(self: &Arc<Self>, method: &str, args: &Value) -> Result<Value> {
         match method {
             "status" => {
@@ -168,6 +189,7 @@ impl App {
             "threads" => {
                 let threads: Vec<_> = self.bindings.snapshot().into_iter().map(|(id,b)| {
                     json!({"thread_id":id, "session_id":b.session_id, "label":b.label, "verified":b.verified,
+                        "delivery": if b.webhook.is_some() { "webhook" } else { "bot" },
                         "inbound_error":b.inbound_error, "outbound_error":b.outbound_error})
                 }).collect();
                 Ok(json!({"threads": threads}))
@@ -176,67 +198,16 @@ impl App {
                 "REST-only mode; start with EIDOLON_FLUXER_GATEWAY=1 to enable waits and the session bridge"
             ),
             "wait" => self.wait(args).await,
-            "open_thread" => {
-                let _lock = self
-                    .opening
-                    .try_lock()
-                    .context("another open is in progress")?;
-                let session = args["session_id"].as_str().context("session_id required")?;
-                let title = args["title"].as_str().context("title required")?.trim();
-                ensure!(
-                    (1..=100).contains(&title.chars().count()),
-                    "title must be 1–100 characters"
-                );
-                ensure!(
-                    self.gateway.lock().unwrap().connected,
-                    "wait for the gateway to connect"
-                );
-                ensure!(
-                    !self
-                        .bindings
-                        .snapshot()
-                        .values()
-                        .any(|b| b.session_id == session),
-                    "session already bound"
-                );
-                let after = self
-                    .host
-                    .log(session, None)
-                    .await?
-                    .last
-                    .context("empty session log")?;
-                let id = self.api.open(title).await?;
-                self.bindings
-                    .commit(|map| {
-                        map.insert(
-                            id.clone(),
-                            Binding {
-                                session_id: session.into(),
-                                label: title.into(),
-                                after,
-                                part: 0,
-                                verified: true,
-                                inbound_error: None,
-                                outbound_error: None,
-                            },
-                        );
-                        Ok(())
-                    })
-                    .with_context(|| {
-                        format!("post {id} created but NOT bound; cannot save binding store")
-                    })?;
-                relay::follow(self.clone(), id.clone());
-                Ok(json!({"thread_id":id, "session_id":session, "label":title}))
-            }
+            "open_thread" | "bind_thread" => self.bind(method, args).await,
             "post" => {
                 let thread = args["thread_id"].as_str().context("thread_id required")?;
-                self.bindings.active(thread)?;
+                let binding = self.bindings.active(thread)?;
                 let text = args["text"].as_str().context("text required")?;
                 ensure!(
                     !text.trim().is_empty() && text.encode_utf16().count() <= 2000,
                     "expected one nonempty message up to 2000 characters"
                 );
-                Ok(json!({"message_id":self.api.post(thread, text, None).await?}))
+                Ok(json!({"message_id":self.post(thread, &binding, text, None).await?}))
             }
             "close_thread" => {
                 let thread = args["thread_id"].as_str().context("thread_id required")?;
@@ -245,5 +216,71 @@ impl App {
             }
             _ => bail!("unknown method"),
         }
+    }
+
+    async fn bind(self: &Arc<Self>, method: &str, args: &Value) -> Result<Value> {
+        let _lock = self
+            .opening
+            .try_lock()
+            .context("another open is in progress")?;
+        let session = args["session_id"].as_str().context("session_id required")?;
+        let (thread, label) = if method == "bind_thread" {
+            let thread = args["thread_id"].as_str().context("thread_id required")?;
+            ensure!(fluxer::is_id(thread), "expected a numeric thread id");
+            ensure!(self.bindings.get(thread).is_none(), "thread already bound");
+            let label = match args.get("label") {
+                None => "Eidolon",
+                Some(value) => value.as_str().context("label must be text")?.trim(),
+            };
+            ensure!(
+                (1..=80).contains(&label.chars().count()),
+                "label must be 1–80 characters"
+            );
+            (Some(thread), label)
+        } else {
+            let title = args["title"].as_str().context("title required")?.trim();
+            ensure!(
+                (1..=100).contains(&title.chars().count()),
+                "title must be 1–100 characters"
+            );
+            (None, title)
+        };
+        ensure!(!self.has_credential(label), "refusing credential in label");
+        ensure!(
+            self.gateway.lock().unwrap().connected,
+            "wait for the gateway to connect"
+        );
+        ensure!(
+            !self
+                .bindings
+                .snapshot()
+                .values()
+                .any(|b| b.session_id == session),
+            "session already bound"
+        );
+        let after = self
+            .host
+            .log(session, None)
+            .await?
+            .last
+            .context("empty session log")?;
+        let (id, webhook) = if let Some(thread) = thread {
+            let hook = self.api.bind_webhook(thread).await?;
+            ensure!(!hook.contains_token(label), "refusing credential in label");
+            (thread.to_owned(), Some(hook))
+        } else {
+            (self.api.open(label).await?, None)
+        };
+        let binding = Binding::new(session, label, after, webhook);
+        let instance = binding.instance.clone();
+        self.bindings
+            .commit(|map| {
+                ensure!(!map.contains_key(&id), "thread already bound");
+                map.insert(id.clone(), binding);
+                Ok(())
+            })
+            .with_context(|| format!("thread {id} NOT bound; cannot save binding store"))?;
+        relay::follow(self.clone(), id.clone(), instance);
+        Ok(json!({"thread_id":id, "session_id":session, "label":label}))
     }
 }

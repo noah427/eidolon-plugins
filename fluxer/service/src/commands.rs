@@ -1,10 +1,10 @@
-//! Operator commands in verified forum threads. This is an allowlist of
+//! Operator commands in verified threads. This is an allowlist of
 //! `eidolon context` arguments, not a shell or a generic CLI proxy.
 use std::time::Duration;
 
 use anyhow::Result;
 
-use crate::{App, relay::chunks};
+use crate::{App, Binding, relay::chunks};
 
 const HELP: &str = "Session commands (public replies; changes need no further confirmation):
 `/help` — show this list
@@ -79,22 +79,20 @@ pub async fn handle(
     app: &App,
     thread: &str,
     message: &str,
-    session: &str,
+    binding: &Binding,
     line: &str,
 ) -> Result<()> {
     let reply = match parse(line) {
         Action::Reply(text) => text.to_owned(),
-        Action::Context(_) if line.contains(&app.api.token) => {
-            "Refusing credential in command.".into()
-        }
+        Action::Context(_) if app.has_credential(line) => "Refusing credential in command.".into(),
         Action::Context(args) => app
             .host
-            .context(session, &args, Duration::from_secs(30))
+            .context(&binding.session_id, &args, Duration::from_secs(30))
             .await
             .unwrap_or_else(|e| e.to_string()),
     };
     // Check before splitting: a credential can straddle the chunk boundary.
-    let text = if reply.contains(&app.api.token) {
+    let text = if app.has_credential(&reply) {
         "Command output withheld: contains a credential."
     } else {
         reply.trim()
@@ -105,8 +103,7 @@ pub async fn handle(
         // POST, never the command, well inside Fluxer's five-minute window.
         let nonce = format!("cmd-{message}-{i}");
         for attempt in 0..3 {
-            app.bindings.active(thread)?;
-            match app.api.post(thread, piece, Some(&nonce)).await {
+            match app.post(thread, binding, piece, Some(&nonce)).await {
                 Ok(_) => break,
                 Err(e) if attempt == 2 => return Err(e),
                 Err(_) => tokio::time::sleep(Duration::from_secs(1 << attempt)).await,

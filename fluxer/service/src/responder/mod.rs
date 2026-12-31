@@ -23,7 +23,7 @@ use tokio::{
 
 use crate::{
     App,
-    fluxer::{GUILD, is_id},
+    fluxer::{GUILD, is_id, is_reply, mentions},
     relay::chunks,
 };
 use session::Agent;
@@ -59,11 +59,9 @@ impl Line {
         }
         let id = |v: &Value| v.as_str().filter(|s| is_id(s)).map(str::to_owned);
         let channel_id = id(&d["channel_id"])?;
-        let mentioned = d["mentions"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|u| u["id"] == bot));
+        let mentioned = mentions(d, bot);
         let from_bot = author["bot"] == true;
-        let is_reply = d["type"] == 19 || d["referenced_message"].is_object();
+        let is_reply = is_reply(d);
         // Replies can include an automatic mention. Only a direct guild ping
         // from another bot is eligible, never its replies or DMs.
         if from_bot && (dm || is_reply || !mentioned) {
@@ -154,7 +152,7 @@ impl Responder {
             .and_then(|s| s.parse().ok())
             .context("EIDOLON_FLUXER_TYPING_INTERVAL_S must be a nonnegative integer")?;
         let backlog = get("EIDOLON_FLUXER_BACKLOG")
-            .unwrap_or_else(|| "20".into())
+            .unwrap_or_else(|| "40".into())
             .to_str()
             .and_then(|s| s.parse().ok())
             .context("EIDOLON_FLUXER_BACKLOG must be a nonnegative integer")?;
@@ -279,7 +277,7 @@ impl Runner {
                         self.agent.turn(dir, prompt).await.and_then(|text| {
                             // Refuse before splitting even if a key spans two chunks.
                             ensure!(
-                                !text.contains(&self.app.api.token),
+                                !self.app.has_credential(&text),
                                 "refusing credential in reply"
                             );
                             Ok(text)
@@ -332,7 +330,7 @@ impl Runner {
                     .is_ok_and(|t| t < Duration::from_secs(270)),
                 "expired reply nonce"
             );
-            match api.post_message(channel, piece, Some(nonce)).await {
+            match api.post_message(channel, piece, Some(nonce), None).await {
                 Ok(msg) => {
                     ensure!(
                         msg["author"]["id"].is_null() || msg["author"]["id"] == api.bot_id,

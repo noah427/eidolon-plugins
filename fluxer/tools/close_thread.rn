@@ -1,7 +1,7 @@
 pub fn manifest() {
     #{
         name: "fluxer_close_thread",
-        description: "Unbind a Fluxer thread, stopping future forwarding in both directions. Does not archive or delete the post, its history or cached images.",
+        description: "Unbind a Fluxer thread, stopping future forwarding in both directions. Does not archive or delete the post, its history, webhook or cached images.",
         approval: "mutating",
         input_schema: #{
             "type": "object",

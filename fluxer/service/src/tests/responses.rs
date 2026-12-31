@@ -333,15 +333,15 @@ async fn dm_runs_persona_and_retries_only_failed_utf16_chunk() {
 }
 
 #[tokio::test]
-async fn default_backlog_keeps_twenty_lines_through_the_wake() {
+async fn default_backlog_keeps_forty_lines_through_the_wake() {
     let f = Fixture::with_bot(true, KNIGHT, vec![]).await;
     fs::write(f.root.path().join("reply"), "").unwrap();
-    let mut events: Vec<_> = (1..25).map(|n| chat(&n.to_string(), "chat")).collect();
-    events.extend([bot_ping("25"), chat("26", "later")]);
+    let mut events: Vec<_> = (1..45).map(|n| chat(&n.to_string(), "chat")).collect();
+    events.extend([bot_ping("45"), chat("46", "later")]);
     f.batch(events, &[]).await;
     let all = f.transcript("345");
-    assert_eq!(all.len(), 26);
-    assert_eq!(f.prompt_rows("run", true), all[5..25]);
+    assert_eq!(all.len(), 46);
+    assert_eq!(f.prompt_rows("run", true), all[5..45]);
 }
 
 #[tokio::test]

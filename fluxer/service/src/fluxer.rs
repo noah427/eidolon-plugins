@@ -1,5 +1,8 @@
 //! Only the fixed instance gets Authorization. In particular an attachment is
 //! not a general URL fetcher, and the HTTP client never follows redirects.
+mod webhook;
+pub use webhook::Webhook;
+
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -26,6 +29,16 @@ pub struct Api {
 
 pub fn is_id(s: &str) -> bool {
     !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok()
+}
+
+pub fn mentions(event: &Value, bot: &str) -> bool {
+    event["mentions"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|u| u["id"] == bot))
+}
+
+pub fn is_reply(event: &Value) -> bool {
+    event["type"] == 19 || event["referenced_message"].is_object()
 }
 
 impl Api {
@@ -138,16 +151,12 @@ impl Api {
         Ok(self.thread_id(&post)?.into())
     }
 
-    pub async fn post(&self, thread: &str, text: &str, nonce: Option<&str>) -> Result<String> {
-        let message = self.post_message(thread, text, nonce).await?;
-        Ok(message["id"].as_str().unwrap().to_owned())
-    }
-
     pub async fn post_message(
         &self,
         thread: &str,
         text: &str,
         nonce: Option<&str>,
+        webhook: Option<(&Webhook, &str)>,
     ) -> Result<Value> {
         ensure!(
             !text.contains(&self.token),
@@ -157,9 +166,13 @@ impl Api {
         if let Some(nonce) = nonce {
             body["nonce"] = json!(nonce);
         }
-        let message = self
-            .request(&format!("channels/{thread}/messages"), Some(body))
-            .await?;
+        let message = if let Some((hook, label)) = webhook {
+            body["username"] = json!(label);
+            self.execute(hook, thread, body).await?
+        } else {
+            self.request(&format!("channels/{thread}/messages"), Some(body))
+                .await?
+        };
         ensure!(
             message["id"].as_str().is_some_and(is_id),
             "no message id returned"
