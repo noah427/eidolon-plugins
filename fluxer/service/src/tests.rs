@@ -1,4 +1,5 @@
 //! No network account, live journal or registered session is used here.
+mod commands;
 mod responses;
 
 use super::*;
@@ -65,6 +66,11 @@ printf '%s\n' "$*" >> calls
 case $1 in
   send) cat > inbox; echo '{"outcome":"delivered"}' ;;
   log) if [ "$4" = --after ]; then cat delta; else cat "$2"; fi ;;
+  context)
+    printf '%s\000' "$@" >> context.argv
+    if [ -e slow ]; then exec sleep 30; fi
+    if [ -e refusal ]; then cat refusal >&2; exit 1; fi
+    cat reply ;;
   run|resume)
     printf '%s\n' "$1" >> turns
     printf '%s\000' "$@" > "$XDG_DATA_HOME/$1.argv" || exit 3

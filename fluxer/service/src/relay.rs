@@ -23,12 +23,22 @@ pub fn eligible(event: &Value) -> bool {
         && event["channel_id"].as_str().is_some_and(is_id)
 }
 
+pub fn command(event: &Value) -> Option<&str> {
+    event["content"]
+        .as_str()
+        .filter(|line| line.starts_with('/'))
+}
+
 // Keep network and CLI I/O off the heartbeat loop. Only validated events for
 // a currently bound thread may enter this queue, and close is checked again
 // after downloading photos, just before delivery.
 pub async fn inbound(app: Arc<App>, mut rx: mpsc::Receiver<Value>) {
     let mut recent = VecDeque::new();
     while let Some(event) = rx.recv().await {
+        // Recheck at the privileged boundary, not just at gateway enqueue.
+        if !eligible(&event) {
+            continue;
+        }
         let thread = event["channel_id"].as_str().unwrap();
         let message = event["id"].as_str().unwrap();
         if recent.iter().any(|s| s == message) {
@@ -46,7 +56,12 @@ pub async fn inbound(app: Arc<App>, mut rx: mpsc::Receiver<Value>) {
 }
 
 async fn deliver(app: &App, thread: &str, message: &str, event: &Value) -> Result<()> {
-    app.bindings.active(thread)?;
+    let binding = app.bindings.active(thread)?;
+    // A slash owns the entire message, even on a typo or a failed command.
+    // Don't download its attachments or fall through to the operator inbox.
+    if let Some(line) = command(event) {
+        return crate::commands::handle(app, thread, message, &binding.session_id, line).await;
+    }
     let mut text = event["content"].as_str().unwrap_or_default().to_owned();
     if let Some(files) = event["attachments"].as_array() {
         for file in files.iter().take(10) {

@@ -9,7 +9,9 @@ post per bound session in Ἑστία (guild `1588078072110776320`, forum
 including replies to prompts given at the terminal. Only Noah's account
 (`1579003733386199040`) can speak to the session from Fluxer. The relay ignores
 other authors, bots, webhooks, crossposts and unbound threads. Use a dedicated
-session for work you want to share.
+session for work you want to share. Messages starting with `/` control that
+session directly. **Command replies are public too**, including any notes
+and goals you ask to see. See [Commands in a thread](#commands-in-a-thread).
 
 | Tool | What it does |
 |---|---|
@@ -46,10 +48,51 @@ order, for a strictly higher numeric ID. This covers the gap between a read
 and a wait while the messages are still in memory. It is not a history fetch:
 use `fluxer_history` after a restart, disconnect or missed window.
 
+## Commands in a thread
+
+In a verified, bound `sessions` thread, Noah (`1579003733386199040`) can
+start a message with `/` instead of sending chat. Try `/help`. The whole
+message is a command: the bridge doesn't forward it as a prompt, deliver
+it to `fluxer_wait`, download its attachments or run `eidolon send`, even
+for a typo. Commands remain public in history and search. Other authors
+can't run commands. This isn't a command interface in DMs or regular channels.
+
+| Command | Effect on the bound session |
+|---|---|
+| `/help` | Show the command list. Unknown or malformed commands also show help. |
+| `/context` | Show total characters, measured input when available and compaction status, without block labels. |
+| `/compact [--keep-last N]` | Ask the session's model to summarise history, keeping the last N messages verbatim (default: none). |
+| `/note [text]` | Show the standing note, or replace it. `/note -` clears it. |
+| `/pin <path>` / `/unpin <path>` | Include a host file in every turn or stop including it. |
+| `/fork <record>` | Move the head to a record; the next turn branches there. |
+| `/fresh` | Drop backend session state so the next turn replays the branch. |
+| `/exclude <record>` / `/restore <record>` | Omit or restore one record in replay, without deleting it. |
+| `/goal`, `/goal list` or `/goals` | Show the journaled goals and pump status. |
+| `/goal create <text>` | Declare a goal. |
+| `/goal complete <id>` / `/goal cancel <id>` | Mark a goal done or cancelled. |
+| `/goal rename <id> <text>` | Replace a goal's wording. |
+| `/decide <prompt>` | Raise a non-blocking question. |
+| `/answer <id> <text>` | Answer it using the full decision ID returned by `/decide`. |
+
+Use one command per message. Paths and free text take the rest of the
+message literally; no shell quoting is needed. Changes have **no second
+confirmation**. Only pin files safe to send to the model, and don't put
+secrets in commands, notes or goals. The CLI has no goal reopen or separate
+steer verb: send ordinary chat to steer an active turn or wake an idle one.
+
+The bridge runs `eidolon context --session <bound-id> …`, never an offline
+log edit. A running session applies changes at a safe turn boundary. After
+30 seconds the bridge stops waiting, **not** the queued change. Check the
+session before repeating a command if the result is uncertain. Replies use
+the normal 2,000 UTF-16 unit limit and disable mentions. A failed post retries
+the same chunk with the same nonce, not the command. Raw CLI diagnostics
+stay off the public thread.
+
 ## Prerequisites
 
 Run from the root of this checkout on Linux, with Nix flakes or a Rust toolchain
-and an Eidolon with plugins, `send --operator` and `log --json --after`.
+and an Eidolon with plugins, `send --operator`, `log --json --after` and
+`context --session <id>` for thread commands.
 Reserve `127.0.0.1:8098` for `eidolon-fluxer`. The bot needs to see and read the
 guild channels, create forum posts and send messages in threads.
 

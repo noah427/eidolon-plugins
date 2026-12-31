@@ -1,6 +1,7 @@
 //! Loopback control plane for Fluxer. The REST reader is always available;
 //! operating a session's operator door requires explicit gateway opt-in.
 mod bindings;
+mod commands;
 mod fluxer;
 mod gateway;
 mod host;

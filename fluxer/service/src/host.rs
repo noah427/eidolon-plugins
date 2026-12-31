@@ -1,6 +1,10 @@
-//! The two CLI doors. `eidolon log` takes a path, not the recipient ID that
-//! `eidolon send` takes. Never open a live binary journal in repair mode.
-use std::{path::PathBuf, process::Stdio, time::Duration};
+//! `eidolon log` takes a path. Use only live session IDs for `send` and
+//! `context`: never open a live binary journal in repair mode.
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -52,6 +56,32 @@ impl Batch {
     }
 }
 
+// `inspect` has no JSON mode. Its heading, block and source labels can
+// contain private paths and prompt excerpts. Publish only the summary rows,
+// never the full report as a fallback if the CLI's layout changes.
+fn inspect_summary(report: &str) -> Result<String> {
+    const UNKNOWN: &str = "Unrecognised Eidolon context report; inspect it locally.";
+    let mut lines = report.lines().rev();
+    let floor = lines
+        .next()
+        .filter(|s| s.starts_with("floor: "))
+        .context(UNKNOWN)?;
+    let input = lines
+        .next()
+        .filter(|s| s.starts_with("last measured input: "))
+        .context(UNKNOWN)?;
+    let total = lines
+        .find(|line| {
+            line.strip_suffix("c total").is_some_and(|n| {
+                n.trim_end_matches('k')
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || c == b'.')
+            })
+        })
+        .context(UNKNOWN)?;
+    Ok(format!("{total}\n{input}\n{floor}"))
+}
+
 impl Host {
     pub fn log_path(&self, session: &str) -> Result<PathBuf> {
         ensure!(
@@ -92,6 +122,57 @@ impl Host {
         })
         .await
         .context("eidolon log timed out")?
+    }
+
+    pub async fn context(&self, session: &str, args: &[&str], limit: Duration) -> Result<String> {
+        // `context --session` treats an existing relative path as a log
+        // *before* it tries a live ID. Don't let a file in the project cast
+        // a command intended for the live owner onto the offline write path.
+        let root = Path::new("/");
+        ensure!(
+            is_id(session) && matches!(root.join(session).try_exists(), Ok(false)),
+            "Cannot safely address the bound session by ID."
+        );
+        let mut cmd = Command::new(&self.cli);
+        cmd.current_dir(root)
+            .args(["context", "--session", session])
+            .args(args)
+            .kill_on_drop(true)
+            .stdin(Stdio::null());
+        let out = timeout(limit, cmd.output())
+            .await
+            .with_context(|| format!("Timed out after {limit:?} waiting for Eidolon. A change may still be queued; check the session before retrying."))?
+            .context("Cannot run eidolon context on the host.")?;
+        if !out.status.success() {
+            // Stderr may include private config, paths or provider errors.
+            // Report known failures without publishing raw diagnostics.
+            let error = String::from_utf8_lossy(&out.stderr);
+            let reason = if error.contains("names no live session") {
+                "The bound session isn't running."
+            } else if error.contains("no open decision") {
+                "No open decision with that ID on this branch."
+            } else if error.contains("not on this branch") {
+                "That record isn't on this branch."
+            } else if error.contains("unrecognized subcommand") {
+                "This command isn't available in the host's Eidolon CLI."
+            } else if error.contains("did not apply") || error.contains("refused") {
+                "The session refused the command. Check its local diagnostics."
+            } else {
+                "Eidolon command failed. Check the session locally before retrying."
+            };
+            anyhow::bail!("{reason}");
+        }
+        let text = std::str::from_utf8(&out.stdout)
+            .context("Invalid UTF-8 in Eidolon response.")?
+            .trim();
+        if args == ["inspect"] {
+            return inspect_summary(text);
+        }
+        Ok(if text.is_empty() {
+            "Eidolon exited successfully with no output.".into()
+        } else {
+            text.into()
+        })
     }
 
     pub async fn send(&self, session: &str, text: &str) -> Result<()> {

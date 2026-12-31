@@ -102,14 +102,17 @@ impl Session {
                     responder.record(&data).await?;
                 }
                 if data["guild_id"] == GUILD {
-                    // Never use the read feed's dedupe or filters to gate operator delivery.
-                    app.gateway.lock().unwrap().feed.push(&data);
-                    if relay::eligible(&data)
+                    // Neither the operator inbox nor a waiting model should
+                    // receive a bound slash command as a chat message.
+                    let bound = relay::eligible(&data)
                         && app
                             .bindings
                             .active(data["channel_id"].as_str().unwrap())
-                            .is_ok()
-                    {
+                            .is_ok();
+                    if !bound || relay::command(&data).is_none() {
+                        app.gateway.lock().unwrap().feed.push(&data);
+                    }
+                    if bound {
                         // On overload, resume BEFORE this event rather than ack it.
                         tx.try_send(data)
                             .map_err(|_| anyhow::anyhow!("relay queue full"))?;

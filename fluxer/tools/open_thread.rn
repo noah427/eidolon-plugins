@@ -1,7 +1,7 @@
 pub fn manifest() {
     #{
         name: "fluxer_open_thread",
-        description: "Create a PUBLIC forum post in sessions on chat.mnemx.ai, bind it to a host Eidolon session, and automatically publish that session's new assistant text there. The pinned operator's messages and photos in this thread wake the session as operator instructions. Use only with the operator's consent. No historical replies are sent.",
+        description: "Create a PUBLIC forum post in sessions on chat.mnemx.ai, bind it to a host Eidolon session, and automatically publish that session's new assistant text there. The pinned operator's chat and photos wake the session as operator instructions. Their messages starting with / instead control the session directly, with public results (/help). Use only with the operator's consent. No historical replies are sent.",
         approval: "mutating",
         input_schema: #{
             "type": "object",
