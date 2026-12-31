@@ -18,6 +18,7 @@ use serde_json::Value;
 use tokio::{
     sync::{Semaphore, mpsc},
     task::JoinSet,
+    time::{self, MissedTickBehavior},
 };
 
 use crate::{
@@ -35,6 +36,8 @@ struct Line {
     timestamp: String,
     author_id: String,
     author: String,
+    #[serde(default)]
+    bot: bool,
     text: String,
     wake: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -46,7 +49,6 @@ impl Line {
         let dm = d["channel_type"] == 1;
         let author = &d["author"];
         if !(dm || (d["channel_type"] == 0 && d["guild_id"] == guild))
-            || author["bot"] == true
             || author["id"] == bot
             || !d["webhook_id"].is_null()
             || !matches!(d["type"].as_u64(), Some(0 | 19))
@@ -60,9 +62,16 @@ impl Line {
         let mentioned = d["mentions"]
             .as_array()
             .is_some_and(|a| a.iter().any(|u| u["id"] == bot));
+        let from_bot = author["bot"] == true;
+        let is_reply = d["type"] == 19 || d["referenced_message"].is_object();
+        // Replies can include an automatic mention. Only a direct guild ping
+        // from another bot is eligible, never its replies or DMs.
+        if from_bot && (dm || is_reply || !mentioned) {
+            return None;
+        }
         let reference = &d["message_reference"];
-        let reply = reference["type"] != 1
-            && (d["type"] == 19 || d["referenced_message"].is_object())
+        let reply = is_reply
+            && reference["type"] != 1
             && (reference["channel_id"].is_null() || reference["channel_id"] == channel_id);
         let wake = dm || mentioned || (reply && d["referenced_message"]["author"]["id"] == bot);
         Some(Self {
@@ -71,6 +80,7 @@ impl Line {
             timestamp: d["timestamp"].as_str().unwrap_or_default().into(),
             author_id: id(&author["id"])?,
             author: author["username"].as_str().unwrap_or_default().into(),
+            bot: from_bot,
             text: d["content"].as_str().unwrap_or_default().into(),
             wake,
             reply_to: if reply {
@@ -93,6 +103,7 @@ pub struct Responder {
 struct Runner {
     app: Arc<App>,
     agent: Agent,
+    typing_interval: Duration,
     slots: Semaphore,
     _lock: File,
 }
@@ -136,6 +147,11 @@ impl Responder {
             .ok()
             .filter(|s| is_id(s))
             .context("invalid EIDOLON_FLUXER_GUILD")?;
+        let typing_seconds = get("EIDOLON_FLUXER_TYPING_INTERVAL_S")
+            .unwrap_or_else(|| "8".into())
+            .to_str()
+            .and_then(|s| s.parse().ok())
+            .context("EIDOLON_FLUXER_TYPING_INTERVAL_S must be a nonnegative integer")?;
         let agent = Agent::configured(get)?;
         private_dir(&root)?;
         let lock = File::open(&root)?;
@@ -156,6 +172,7 @@ impl Responder {
             runner: Arc::new(Runner {
                 app,
                 agent,
+                typing_interval: Duration::from_secs(typing_seconds),
                 slots: Semaphore::new(1),
                 _lock: lock,
             }),
@@ -219,13 +236,38 @@ impl Responder {
     }
 }
 
+async fn typing(app: Arc<App>, channel: String, interval: Duration) {
+    let mut ticks = time::interval(interval);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut warned = false;
+    loop {
+        ticks.tick().await; // The first tick is immediate.
+        if let Err(e) = app.api.typing(&channel).await
+            && !warned
+        {
+            eprintln!("Fluxer: channel {channel} typing failed: {e}");
+            warned = true;
+        }
+    }
+}
+
 impl Runner {
     async fn drain(&self, channel: &str, dir: &Path, inbox: &Inbox) -> Result<()> {
+        // A turn and its durable Post job share one ticker. Dropping the set
+        // also cancels it on a storage error or when the worker is aborted.
+        let mut ticker = JoinSet::new();
         while let Some(job) = access(inbox, |s| s.next()).await? {
             match job {
                 Job::Turn { wake, prompt } => {
                     let turn = {
                         let _slot = self.slots.acquire().await?;
+                        if !self.typing_interval.is_zero() {
+                            ticker.spawn(typing(
+                                self.app.clone(),
+                                channel.into(),
+                                self.typing_interval,
+                            ));
+                        }
                         self.agent.turn(dir, prompt).await.and_then(|text| {
                             // Refuse before splitting even if a key spans two chunks.
                             ensure!(
@@ -242,6 +284,7 @@ impl Runner {
                             started: SystemTime::now(),
                         }),
                         Err(reason) => {
+                            ticker.shutdown().await;
                             eprintln!("Fluxer: no settled response to wake {wake}: {reason}");
                             None
                         }
@@ -261,6 +304,7 @@ impl Runner {
                             }
                         }
                     }
+                    ticker.shutdown().await;
                     access(inbox, Store::finish).await?;
                 }
             }
@@ -299,6 +343,7 @@ impl Runner {
                             .as_str()
                             .unwrap_or_default()
                             .into(),
+                        bot: true,
                         text: piece.into(),
                         wake: false,
                         reply_to: Some(reply.wake.clone()),

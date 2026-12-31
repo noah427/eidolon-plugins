@@ -81,6 +81,7 @@ case $1 in
       [ "$2" = "$log" ] && [ -f "$2" ] || exit 5
     fi
     if [ "$1" = run ] && [ -e slow ]; then printf 'partial'; exec sleep 30; fi
+    while [ -e hold ]; do sleep 0.02; done
     cat reply ;;
   *) exit 2 ;;
 esac

@@ -59,6 +59,7 @@ pub(super) struct Store {
     ids: HashSet<u64>,
     end: u64,
     wakes: VecDeque<Wake>,
+    last_wake_was_bot: bool,
     progress: Progress,
     confirmed: usize,
 }
@@ -78,6 +79,7 @@ impl Store {
             ids: HashSet::new(),
             end: 0,
             wakes: VecDeque::new(),
+            last_wake_was_bot: false,
             confirmed: 0,
         };
         let file = store.transcript()?;
@@ -129,6 +131,11 @@ impl Store {
         let start = self.end;
         self.end += len as u64;
         self.ids.insert(line.id.parse().unwrap());
+        // Rebuild the loop guard even for consumed wakes on restart. Neither
+        // ordinary chatter nor our own posted chunks reset the budget.
+        if line.wake {
+            self.last_wake_was_bot = line.bot;
+        }
         if line.wake && self.end > self.progress.through {
             self.wakes.push_back(Wake {
                 id: line.id,
@@ -149,7 +156,9 @@ impl Store {
     }
 
     pub fn append(&mut self, line: Line) -> Result<bool> {
-        if self.ids.contains(&line.id.parse::<u64>()?) {
+        if (line.wake && line.bot && self.last_wake_was_bot)
+            || self.ids.contains(&line.id.parse::<u64>()?)
+        {
             return Ok(false);
         }
         let mut file = self.transcript()?;

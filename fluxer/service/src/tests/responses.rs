@@ -17,7 +17,7 @@ impl Fixture {
     }
 
     async fn batch(&self, events: Vec<Value>, options: &[(&str, &str)]) {
-        let mut vars = vec![("RESPOND", "1")];
+        let mut vars = vec![("RESPOND", "1"), ("TYPING_INTERVAL_S", "0")];
         vars.extend_from_slice(options);
         let responder = self.respond(&vars).unwrap().unwrap();
         let (mut server, mut relay, task) =
@@ -59,6 +59,12 @@ fn mention(id: &str) -> Value {
     e
 }
 
+fn bot_ping(id: &str) -> Value {
+    let mut e = mention(id);
+    e["author"] = json!({"id":MELI,"username":"Meli","bot":true});
+    e
+}
+
 #[tokio::test]
 async fn responder_requires_both_switches_and_otherwise_ignores_config() {
     let f = Fixture::new(false, vec![]).await;
@@ -73,6 +79,7 @@ async fn responder_requires_both_switches_and_otherwise_ignores_config() {
     for bad in [
         vec![("RESPOND", "yes")],
         vec![("RESPOND", "1"), ("TURN_TIMEOUT_S", "0")],
+        vec![("RESPOND", "1"), ("TYPING_INTERVAL_S", "-1")],
         vec![("RESPOND", "1"), ("PERSONA", "x"), ("SPINE", "y")],
     ] {
         assert!(f.respond(&bad).is_err());
@@ -81,7 +88,7 @@ async fn responder_requires_both_switches_and_otherwise_ignores_config() {
 }
 
 #[tokio::test]
-async fn responder_records_only_eligible_humans_and_never_wakes_on_text_or_forwards() {
+async fn responder_filters_channels_and_never_wakes_on_text_or_forwards() {
     let f = Fixture::with_bot(true, KNIGHT, vec![]).await;
     let mut quiet = chat("1", &format!("quoted <@{KNIGHT}>"));
     quiet["mentions"] = json!([{"id":MELI}]);
@@ -98,7 +105,7 @@ async fn responder_records_only_eligible_humans_and_never_wakes_on_text_or_forwa
         ("flags", json!(6)),
         ("type", json!(7)),
         ("author", json!({"id":KNIGHT})),
-        ("author", json!({"id":"67","bot":true})),
+        ("author", json!({"id":KNIGHT,"bot":true})),
         ("id", json!("../bad")),
         ("channel_id", json!("../bad")),
     ] {
@@ -113,6 +120,71 @@ async fn responder_records_only_eligible_humans_and_never_wakes_on_text_or_forwa
     assert_eq!(rows[0]["author"], "Ada");
     assert!(!f.root.path().join("turns").exists());
     assert!(f.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn bot_chatter_other_mentions_replies_and_dms_are_not_recorded() {
+    let f = Fixture::with_bot(true, KNIGHT, vec![]).await;
+    let mut chatter = bot_ping("1");
+    chatter["content"] = json!(format!("quoted <@{KNIGHT}>"));
+    chatter["mentions"] = json!([]);
+    let mut other = bot_ping("2");
+    other["mentions"] = json!([{"id":"1234"}]);
+    let mut reply = bot_ping("3");
+    reply["type"] = json!(19);
+    reply["referenced_message"] = json!({"author":{"id":KNIGHT}});
+    reply["message_reference"] = json!({"channel_id":"345","message_id":"89"});
+    let mut unmentioned = reply.clone();
+    unmentioned["id"] = json!("4");
+    unmentioned["mentions"] = json!([]);
+    let mut dm = bot_ping("5");
+    dm["channel_type"] = json!(1);
+    dm.as_object_mut().unwrap().remove("guild_id");
+    f.batch(vec![chatter, other, reply, unmentioned, dm], &[])
+        .await;
+    assert!(!f.root.path().join("state/345").exists());
+    assert!(!f.root.path().join("turns").exists());
+    assert!(f.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn bot_mention_wakes_once_per_channel_until_a_human_wake_even_across_restart() {
+    let f = Fixture::with_bot(
+        true,
+        KNIGHT,
+        (101..=104)
+            .map(|id| reply(json!({"id":id.to_string()})))
+            .collect(),
+    )
+    .await;
+    fs::write(f.root.path().join("reply"), "answer").unwrap();
+    let mut ping = bot_ping("1");
+    ping["mentions"] = json!([{"id":"1234"},{"id":KNIGHT}]);
+    f.batch(vec![ping, bot_ping("2")], &[]).await;
+    let rows = f.transcript("345");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["author_id"], MELI);
+    assert_eq!(rows[0]["bot"], true);
+    assert_eq!(rows[0]["wake"], true);
+    assert_eq!(rows[1]["reply_to"], "1");
+    assert!(f.file("state/345/run.argv").contains("\"bot\":true"));
+
+    // Neither restarting, a posted answer, nor human context reopens 345.
+    let mut different_bot = bot_ping("4");
+    different_bot["author"]["id"] = json!("555");
+    let mut elsewhere = bot_ping("5");
+    elsewhere["channel_id"] = json!("678");
+    f.batch(vec![chat("3", "context"), different_bot, elsewhere], &[])
+        .await;
+    assert_eq!(f.transcript("345").len(), 3);
+    assert_eq!(f.transcript("678")[1]["reply_to"], "5");
+
+    f.batch(vec![mention("6"), bot_ping("7"), bot_ping("8")], &[])
+        .await;
+    let rows = f.transcript("345");
+    assert_eq!(rows.len(), 7);
+    assert_eq!(rows.last().unwrap()["reply_to"], "7");
+    assert_eq!(f.file("turns"), "run\nrun\nresume\nresume\n");
 }
 
 #[tokio::test]
@@ -310,12 +382,66 @@ async fn restart_mid_post_only_retries_unconfirmed_chunk_without_model() {
 }
 
 #[tokio::test]
+async fn typing_posts_with_bot_auth_and_accepts_no_content() {
+    let f = Fixture::new(true, vec![StatusCode::NO_CONTENT.into_response()]).await;
+    f.app.api.typing("678").await.unwrap();
+    assert_eq!(
+        f.calls.lock().unwrap()[0],
+        json!({"method":"POST", "uri":"/api/v1/channels/678/typing", "auth":"Bot fake-test-key", "body":null})
+    );
+}
+
+#[tokio::test]
+async fn typing_refreshes_during_a_slow_turn_despite_failure_and_stops_after_post() {
+    let f = Fixture::with_bot(
+        true,
+        KNIGHT,
+        vec![
+            StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            StatusCode::NO_CONTENT.into_response(),
+            reply(json!({"id":"91"})),
+        ],
+    )
+    .await;
+    fs::write(f.root.path().join("reply"), "settled").unwrap();
+    let hold = f.root.path().join("hold");
+    fs::write(&hold, "").unwrap();
+    let mut responder = f
+        .respond(&[("RESPOND", "1"), ("TYPING_INTERVAL_S", "1")])
+        .unwrap()
+        .unwrap();
+    responder.record(&mention("1")).await.unwrap();
+    timeout(Duration::from_secs(4), async {
+        // Keep the CLI in flight until the server observes a refresh.
+        while f.calls.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        fs::remove_file(hold).unwrap();
+        responder.join().await;
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let wire = f.calls.lock().unwrap();
+    assert_eq!(wire.len(), 3);
+    assert_eq!(wire[0]["uri"], "/api/v1/channels/345/typing");
+    assert_eq!(wire[1], wire[0]);
+    assert_eq!(wire[2]["uri"], "/api/v1/channels/345/messages");
+    assert_eq!(wire[2]["body"]["content"], "settled");
+}
+
+#[tokio::test]
 async fn slow_turn_does_not_block_heartbeat_or_later_wakes_in_configured_guild() {
     let f = Fixture::with_bot(true, KNIGHT, vec![reply(json!({"id":"91"}))]).await;
     fs::write(f.root.path().join("slow"), "").unwrap();
     fs::write(f.root.path().join("reply"), "settled").unwrap();
     let responder = f
-        .respond(&[("RESPOND", "1"), ("GUILD", "999"), ("TURN_TIMEOUT_S", "2")])
+        .respond(&[
+            ("RESPOND", "1"),
+            ("GUILD", "999"),
+            ("TURN_TIMEOUT_S", "2"),
+            ("TYPING_INTERVAL_S", "0"),
+        ])
         .unwrap();
     let (mut server, _relay, task) =
         start_gateway_with_responder(f.app.clone(), KNIGHT, responder).await;

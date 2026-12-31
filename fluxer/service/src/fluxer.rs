@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use reqwest::{Client, RequestBuilder, Url, redirect};
+use reqwest::{Client, RequestBuilder, Response, Url, redirect};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
@@ -70,6 +70,14 @@ impl Api {
             Some(value) => self.http.post(url).json(&value),
             None => self.http.get(url),
         };
+        self.send(request)
+            .await?
+            .json()
+            .await
+            .context("invalid Fluxer response")
+    }
+
+    async fn send(&self, request: RequestBuilder) -> Result<Response> {
         let response = self
             .authorize(request)
             .send()
@@ -80,7 +88,13 @@ impl Api {
             "Fluxer HTTP {}",
             response.status()
         );
-        response.json().await.context("invalid Fluxer response")
+        Ok(response)
+    }
+
+    pub async fn typing(&self, channel: &str) -> Result<()> {
+        let url = format!("{}/api/v1/channels/{channel}/typing", self.origin);
+        self.send(self.http.post(url)).await?; // 204 No Content
+        Ok(())
     }
 
     fn authorize(&self, request: RequestBuilder) -> RequestBuilder {

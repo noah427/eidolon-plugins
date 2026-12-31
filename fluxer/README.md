@@ -174,8 +174,17 @@ this bot with a DM, an explicit mention in a guild text channel, or a reply
 whose referenced message identifies the bot as its author. The bot ID comes
 from the token, not a name or a substring in the text. Other human messages
 in the configured guild's text channels are saved as context but never wake
-a session. Bots, webhooks, crossposts, group DMs, threads and other message
-types besides ordinary messages and replies are ignored by the responder.
+a session. The responder ignores its own gateway messages, webhooks,
+crossposts, group DMs, threads and message types besides ordinary messages
+and replies.
+
+Another bot can wake the responder **only** in a guild text channel when
+its message's `mentions` array includes this bot's resolved ID. Bot replies
+and DMs never qualify. To prevent loops, after a bot wake that channel must
+have a **human wake** before another bot wake is accepted. Ordinary chatter,
+the responder's own posts and restarts don't reset this limit. Accepted bot
+messages are marked `"bot":true` in the transcript and prompt; other incoming
+bot messages aren't recorded.
 
 Each wake sends the recent backlog through that message as untrusted JSON
 lines, oldest first, to `eidolon run` or `eidolon resume`. **Both use
@@ -184,7 +193,9 @@ for untrusted chat to influence. Use a dedicated user with a restricted
 Eidolon configuration and policy. The service posts trimmed successful
 stdout to the same channel with mentions disabled, in chunks of at most
 2,000 UTF-16 units. Empty or failed turns aren't posted. Each channel runs
-in order, with at most one model process across channels.
+in order, with at most one model process across channels. Once a turn starts,
+the responder sends a typing indicator and refreshes it until the reply is
+posted or the turn fails. A failed typing request doesn't interrupt the turn.
 
 | Environment variable | Meaning when enabled |
 |---|---|
@@ -196,6 +207,7 @@ in order, with at most one model process across channels.
 | `EIDOLON_FLUXER_MODEL` | Optional `--model` on new sessions; otherwise use the configured default. |
 | `EIDOLON_FLUXER_GUILD` | Guild ID for the responder only; default `1588078072110776320`. Does not retarget the forum relay, reads or waits. |
 | `EIDOLON_FLUXER_TURN_TIMEOUT_S` | Positive integer seconds per turn, default `600`. |
+| `EIDOLON_FLUXER_TYPING_INTERVAL_S` | Integer seconds between typing indicators, default `8`. Set `0` to disable them. |
 
 Under the state directory, `<channel-id>/` is that session's `XDG_DATA_HOME`.
 It contains `eidolon/sessions/*.eid`, **`transcript.jsonl` (0600), including
