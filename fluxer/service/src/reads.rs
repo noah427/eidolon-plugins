@@ -23,14 +23,21 @@ fn id(value: &Value) -> Result<&str> {
 
 // Do not dump whole API responses into the session. In particular omit
 // attachment signatures, users' profile data and nested referenced messages.
+pub fn message(m: &Value) -> Value {
+    let attachments: Vec<_> = m["attachments"].as_array().into_iter().flatten()
+        .map(|a| json!({"filename":a["filename"], "content_type":a["content_type"], "size":a["size"]})).collect();
+    json!({"id":m["id"], "channel_id":m["channel_id"], "timestamp":m["timestamp"],
+        "author_id":m["author"]["id"], "author":m["author"]["username"], "content":m["content"],
+        "reply_to":m["message_reference"]["message_id"], "attachments":attachments})
+}
+
 fn messages(rows: &Value) -> Result<Vec<Value>> {
-    Ok(rows.as_array().context("invalid message page")?.iter().map(|m| {
-        let attachments: Vec<_> = m["attachments"].as_array().into_iter().flatten()
-            .map(|a| json!({"filename":a["filename"], "content_type":a["content_type"], "size":a["size"]})).collect();
-        json!({"id":m["id"], "channel_id":m["channel_id"], "timestamp":m["timestamp"],
-            "author_id":m["author"]["id"], "author":m["author"]["username"], "content":m["content"],
-            "reply_to":m["message_reference"]["message_id"], "attachments":attachments})
-    }).collect())
+    Ok(rows
+        .as_array()
+        .context("invalid message page")?
+        .iter()
+        .map(message)
+        .collect())
 }
 
 fn channels(rows: &Value) -> Result<Vec<Value>> {

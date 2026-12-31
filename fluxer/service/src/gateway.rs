@@ -1,5 +1,4 @@
-//! One WebSocket, one ordered relay queue. Reconnection retains only the
-//! protocol's session ID and last accepted sequence, not a guild cache.
+//! One WebSocket feeds independent message waits and the ordered relay queue.
 use anyhow::{Context, Result, bail, ensure};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -14,13 +13,21 @@ use tokio_tungstenite::{WebSocketStream, connect_async, tungstenite::Message};
 use crate::{
     App,
     fluxer::{BOT, FORUM, GUILD},
-    relay,
+    relay, wait,
 };
 
 #[derive(Default)]
 pub struct Status {
     pub connected: bool,
     pub error: Option<String>,
+    pub feed: wait::Feed,
+}
+
+impl Status {
+    fn disconnect(&mut self) -> bool {
+        self.feed.disconnect();
+        std::mem::take(&mut self.connected)
+    }
 }
 
 #[derive(Default)]
@@ -73,22 +80,23 @@ impl Session {
                 }
                 ensure!(self.id.is_some(), "no session to resume");
                 self.disconnected = None;
-                *app.gateway.lock().unwrap() = Status {
-                    connected: true,
-                    error: None,
-                };
+                let mut status = app.gateway.lock().unwrap();
+                status.connected = true;
+                status.error = None;
             }
-            Some("MESSAGE_CREATE")
-                if self.id.is_some()
-                    && relay::eligible(&data)
+            Some("MESSAGE_CREATE") if self.id.is_some() && data["guild_id"] == GUILD => {
+                // Never use the read feed's dedupe or filters to gate operator delivery.
+                app.gateway.lock().unwrap().feed.push(&data);
+                if relay::eligible(&data)
                     && app
                         .bindings
                         .active(data["channel_id"].as_str().unwrap())
-                        .is_ok() =>
-            {
-                // On overload, resume BEFORE this event rather than ack it.
-                tx.try_send(data)
-                    .map_err(|_| anyhow::anyhow!("relay queue full"))?;
+                        .is_ok()
+                {
+                    // On overload, resume BEFORE this event rather than ack it.
+                    tx.try_send(data)
+                        .map_err(|_| anyhow::anyhow!("relay queue full"))?;
+                }
             }
             Some("THREAD_DELETE")
                 if self.id.is_some() && data["parent_id"] == FORUM && data["guild_id"] == GUILD =>
@@ -127,7 +135,7 @@ pub async fn run(app: Arc<App>) {
         let connected = {
             let mut status = app.gateway.lock().unwrap();
             status.error = result.err().map(|e| e.to_string());
-            std::mem::take(&mut status.connected)
+            status.disconnect()
         };
         // A new Identify is limited to six per minute. Resume promptly when
         // possible, but back off on a gateway or credential failure.
@@ -206,7 +214,7 @@ pub async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
                 Some(7) => bail!("gateway requested reconnect"),
                 Some(9) => {
                     *session = Session::default();
-                    app.gateway.lock().unwrap().connected = false;
+                    app.gateway.lock().unwrap().disconnect();
                     write(&mut ws, session.handshake(&app.api.token)).await?;
                     continue;
                 }

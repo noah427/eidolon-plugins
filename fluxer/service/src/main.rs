@@ -8,6 +8,7 @@ mod reads;
 mod relay;
 #[cfg(test)]
 mod tests;
+mod wait;
 
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
@@ -169,8 +170,9 @@ impl App {
                 Ok(json!({"threads": threads}))
             }
             _ if !self.enabled => bail!(
-                "REST-only mode; start with EIDOLON_FLUXER_GATEWAY=1 to enable the session bridge"
+                "REST-only mode; start with EIDOLON_FLUXER_GATEWAY=1 to enable waits and the session bridge"
             ),
+            "wait" => self.wait(args).await,
             "open_thread" => {
                 let _lock = self
                     .opening

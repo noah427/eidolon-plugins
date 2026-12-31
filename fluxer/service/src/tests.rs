@@ -76,7 +76,7 @@ esac
             bindings: Bindings::load(path.join("bindings")).unwrap(),
             gateway: Mutex::new(gateway::Status {
                 connected: enabled,
-                error: None,
+                ..gateway::Status::default()
             }),
             enabled,
             opening: tokio::sync::Mutex::new(()),
@@ -169,7 +169,7 @@ async fn health_is_public_but_calls_require_auth_and_writes_require_opt_in() {
         .unwrap();
     assert_eq!(status["result"]["bound_threads"], 0);
     assert!(!status.to_string().contains("fake-test-key"));
-    for method in ["open_thread", "post", "close_thread"] {
+    for method in ["wait", "open_thread", "post", "close_thread"] {
         assert!(
             f.app
                 .dispatch(method, &json!({}))
@@ -382,19 +382,26 @@ async fn photos_use_local_ids_and_send_once_as_operator_over_stdin() {
     assert!(wire[0]["auth"].is_null());
 }
 
-#[tokio::test]
-async fn gateway_identifies_heartbeats_and_routes_only_bound_messages() {
-    let f = Fixture::new(true, vec![]).await;
-    f.bind();
+type Socket = WebSocketStream<tokio::io::DuplexStream>;
+
+fn msg(v: Value) -> Message {
+    Message::Text(v.to_string().into())
+}
+
+async fn start_gateway(
+    app: Arc<App>,
+) -> (
+    Socket,
+    mpsc::Receiver<Value>,
+    tokio::task::JoinHandle<Result<()>>,
+) {
     let (client, server) = tokio::io::duplex(8192);
     let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
     let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
-    let (tx, mut rx) = mpsc::channel(4);
-    let app = f.app.clone();
+    let (tx, rx) = mpsc::channel(4);
     let task = tokio::spawn(async move {
         gateway::drive(&app, &tx, &mut gateway::Session::default(), client).await
     });
-    let msg = |v: Value| Message::Text(v.to_string().into());
     server
         .send(msg(json!({"op":10,"d":{"heartbeat_interval":41250}})))
         .await
@@ -403,21 +410,33 @@ async fn gateway_identifies_heartbeats_and_routes_only_bound_messages() {
     let ident: Value = serde_json::from_slice(&id.into_data()).unwrap();
     assert_eq!(ident["op"], 2);
     assert_eq!(ident["d"]["token"], "fake-test-key");
-    let mut unbound = event();
-    unbound["channel_id"] = json!("888");
-    let mut own = event();
-    own["author"]["id"] = json!(BOT);
     server
         .send(msg(
             json!({"op":0,"t":"READY","s":1,"d":{"session_id":"abc","user":{"id":BOT}}}),
         ))
         .await
         .unwrap();
+    (server, rx, task)
+}
+
+async fn create(server: &mut Socket, seq: usize, data: Value) {
+    server
+        .send(msg(json!({"op":0,"t":"MESSAGE_CREATE","s":seq,"d":data})))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn gateway_identifies_heartbeats_and_routes_only_bound_messages() {
+    let f = Fixture::new(true, vec![]).await;
+    f.bind();
+    let (mut server, mut rx, task) = start_gateway(f.app.clone()).await;
+    let mut unbound = event();
+    unbound["channel_id"] = json!("888");
+    let mut own = event();
+    own["author"]["id"] = json!(BOT);
     for (i, data) in [own, unbound, event()].into_iter().enumerate() {
-        server
-            .send(msg(json!({"op":0,"t":"MESSAGE_CREATE","s":2+i,"d":data})))
-            .await
-            .unwrap();
+        create(&mut server, 2 + i, data).await;
     }
     server.send(msg(json!({"op":1,"d":null}))).await.unwrap();
     let beat = timeout(Duration::from_secs(2), server.next())
@@ -434,4 +453,185 @@ async fn gateway_identifies_heartbeats_and_routes_only_bound_messages() {
     assert!(task.await.unwrap().is_err());
     assert_eq!(rx.recv().await.unwrap(), event());
     assert!(rx.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn wait_filters_unbound_gateway_messages_and_returns_only_a_summary() {
+    let f = Fixture::new(true, vec![]).await;
+    let (mut server, mut relay, _task) = start_gateway(f.app.clone()).await;
+    let args = json!({"channel_id":"345", "author_id":"222", "contains":"HÉllo", "mentions":"123",
+        "mentions_me":true,"reply_to":"42","has":"image","from_bots":false,"after":"999","timeout_s":2});
+    let mut wait = std::pin::pin!(f.app.dispatch("wait", &args));
+    // Poll once to subscribe before writing any frames; no scheduling sleeps.
+    assert!(futures::poll!(&mut wait).is_pending());
+    let good = json!({"id":"2000","guild_id":GUILD,"channel_id":"345","channel_type":0,
+        "timestamp":"now","author":{"id":"222","username":"test"},"content":"Oh, héLLo!",
+        "mentions":[{"id":"123"},{"id":BOT}],"message_reference":{"message_id":"42"},
+        "attachments":[{"filename":"a.png","content_type":"image/png","size":17,"url":"signed-secret"}]});
+    for (i, (key, value)) in [
+        ("guild_id", json!("777")),
+        ("channel_id", json!("666")),
+        ("author", json!({"id":"555"})),
+        ("author", json!({"id":"222","bot":true})),
+        ("content", json!("not here")),
+        ("mentions", json!([{"id":BOT}])),
+        ("mentions", json!([{"id":"123"}])),
+        ("message_reference", json!({"message_id":"41"})),
+        ("attachments", json!([{"content_type":"text/plain"}])),
+        ("id", json!("999")),
+        ("id", json!("98")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut bad = good.clone();
+        bad["id"] = json!((1000 + i).to_string());
+        bad[key] = value;
+        create(&mut server, 2 + i, bad).await;
+    }
+    create(&mut server, 13, good).await;
+    let got = wait.await.unwrap();
+    assert_eq!(got["matched"], true);
+    assert_eq!(got["timed_out"], false);
+    assert!(got["waited_ms"].is_u64());
+    assert_eq!(
+        got["message"],
+        json!({"id":"2000","channel_id":"345","timestamp":"now",
+        "author_id":"222","author":"test","content":"Oh, héLLo!","reply_to":"42",
+        "attachments":[{"filename":"a.png","content_type":"image/png","size":17}]})
+    );
+    assert!(relay.try_recv().is_err());
+    assert!(f.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn wait_broadcasts_to_independent_readers_and_replays_only_after_a_numeric_id() {
+    let f = Fixture::new(true, vec![]).await;
+    let (mut server, _rx, _task) = start_gateway(f.app.clone()).await;
+    let any = json!({"timeout_s":2});
+    let own = json!({"author_id":BOT,"timeout_s":2});
+    let mut default_wait = std::pin::pin!(f.app.dispatch("wait", &any));
+    let mut self_wait = std::pin::pin!(f.app.dispatch("wait", &own));
+    assert!(futures::poll!(&mut default_wait).is_pending());
+    assert!(futures::poll!(&mut self_wait).is_pending());
+    let mut e = event();
+    e["author"] = json!({"id":BOT,"bot":true});
+    e["id"] = json!("999");
+    create(&mut server, 2, e.clone()).await;
+    assert_eq!(self_wait.await.unwrap()["message"]["id"], "999");
+    e["id"] = json!("1000");
+    e["author"] = json!({"id":"888","bot":true});
+    e["attachments"] = json!([{"content_type":"text/plain"}]);
+    create(&mut server, 3, e).await;
+    assert_eq!(default_wait.await.unwrap()["message"]["id"], "1000");
+    let mut human = event();
+    human["id"] = json!("1001");
+    human["embeds"] = json!([{"url":"not returned"}]);
+    create(&mut server, 4, human).await;
+    for (args, id) in [
+        (json!({"after":"999"}), "1000"),
+        (json!({"after":"99","from_bots":true}), "1000"),
+        (json!({"after":"99","has":"file"}), "1000"),
+        (json!({"after":"99","from_operator":true}), "1001"),
+        (json!({"after":"99","has":"link"}), "1001"),
+        (json!({"after":"1000"}), "1001"),
+    ] {
+        let got = timeout(Duration::from_secs(2), f.app.dispatch("wait", &args))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got["message"]["id"], id, "{args}");
+    }
+}
+
+#[tokio::test]
+async fn wait_without_after_ignores_buffer_and_redelivery_then_times_out() {
+    let f = Fixture::new(true, vec![]).await;
+    let (mut server, _rx, _task) = start_gateway(f.app.clone()).await;
+    create(&mut server, 2, event()).await;
+    let args = json!({"after":"455", "timeout_s":2});
+    assert_eq!(
+        f.app.dispatch("wait", &args).await.unwrap()["matched"],
+        true
+    );
+    let args = json!({"timeout_s":1});
+    let mut wait = std::pin::pin!(f.app.dispatch("wait", &args));
+    assert!(futures::poll!(&mut wait).is_pending());
+    create(&mut server, 3, event()).await;
+    let got = wait.await.unwrap();
+    assert_eq!(got["matched"], false);
+    assert_eq!(got["timed_out"], true);
+    assert!(got["waited_ms"].as_u64().unwrap() >= 1000);
+    assert!(got.get("message").is_none());
+}
+
+#[tokio::test]
+async fn wait_window_evicts_the_oldest_distinct_id_and_reports_lag() {
+    let f = Fixture::new(true, vec![]).await;
+    let args = json!({"timeout_s":2});
+    let mut wait = std::pin::pin!(f.app.dispatch("wait", &args));
+    assert!(futures::poll!(&mut wait).is_pending());
+    let mut e = event();
+    {
+        let mut gateway = f.app.gateway.lock().unwrap();
+        for id in 2..=258 {
+            e["id"] = json!(id.to_string());
+            gateway.feed.push(&e);
+        }
+        gateway.feed.push(&e);
+    }
+    assert!(wait.await.unwrap_err().to_string().contains("fell behind"));
+    let got = f
+        .app
+        .dispatch("wait", &json!({"after":"1", "timeout_s":2}))
+        .await
+        .unwrap();
+    assert_eq!(got["message"]["id"], "3");
+}
+
+#[tokio::test]
+async fn wait_rejects_invalid_filters_and_disconnected_gateway() {
+    let f = Fixture::new(true, vec![]).await;
+    for args in [
+        json!(null),
+        json!([]),
+        json!({"unknown":true}),
+        json!({"channel_id":123}),
+        json!({"author_id":"0"}),
+        json!({"mentions":"0123"}),
+        json!({"reply_to":"no"}),
+        json!({"after":"18446744073709551616"}),
+        json!({"contains":""}),
+        json!({"contains":"α".repeat(257)}),
+        json!({"contains":false}),
+        json!({"has":"video"}),
+        json!({"from_operator":null}),
+        json!({"from_bots":1}),
+        json!({"mentions_me":"yes"}),
+        json!({"timeout_s":0}),
+        json!({"timeout_s":301}),
+        json!({"timeout_s":1.5}),
+    ] {
+        assert!(
+            timeout(Duration::from_secs(1), f.app.dispatch("wait", &args))
+                .await
+                .unwrap()
+                .is_err(),
+            "{args}"
+        );
+    }
+    let (mut server, _rx, _task) = start_gateway(f.app.clone()).await;
+    let args = json!({"timeout_s":2});
+    let mut wait = std::pin::pin!(f.app.dispatch("wait", &args));
+    assert!(futures::poll!(&mut wait).is_pending());
+    server.send(msg(json!({"op":9}))).await.unwrap();
+    assert!(wait.await.unwrap_err().to_string().contains("disconnected"));
+    assert!(
+        f.app
+            .dispatch("wait", &args)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("not connected")
+    );
 }
