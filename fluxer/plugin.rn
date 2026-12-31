@@ -2,7 +2,7 @@ pub fn manifest() {
     #{
         name: "fluxer",
         version: "0.1.0",
-        description: "Search and read Fluxer guild chat on chat.mnemx.ai. With the gateway enabled, wait for filtered messages or bind sessions forum posts to Eidolon sessions: operator messages and photos in, new assistant text out.",
+        description: "Search and read Fluxer guild chat on chat.mnemx.ai. With the gateway enabled, wait for filtered messages or bind sessions forum posts to Eidolon sessions: operator messages and photos in, new assistant text out. An opt-in responder answers channel mentions, replies and DMs.",
         service: #{
             command: "eidolon-fluxer",
             readiness: #{ port: 8098, health: "/health" },

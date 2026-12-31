@@ -1,4 +1,6 @@
 //! No network account, live journal or registered session is used here.
+mod responses;
+
 use super::*;
 use axum::{
     body::Bytes,
@@ -63,6 +65,17 @@ printf '%s\n' "$*" >> calls
 case $1 in
   send) cat > inbox; echo '{"outcome":"delivered"}' ;;
   log) if [ "$4" = --after ]; then cat delta; else cat "$2"; fi ;;
+  run|resume)
+    printf '%s\n' "$1" >> turns
+    printf '%s\000' "$@" > "$XDG_DATA_HOME/$1.argv" || exit 3
+    log="$XDG_DATA_HOME/eidolon/sessions/123.eid"
+    if [ "$1" = run ]; then
+      [ ! -e "$log" ] && touch "$log" || exit 4
+    else
+      [ "$2" = "$log" ] && [ -f "$2" ] || exit 5
+    fi
+    if [ "$1" = run ] && [ -e slow ]; then printf 'partial'; exec sleep 30; fi
+    cat reply ;;
   *) exit 2 ;;
 esac
 "#;
@@ -450,12 +463,35 @@ async fn start_gateway(
     mpsc::Receiver<Value>,
     tokio::task::JoinHandle<Result<()>>,
 ) {
+    start_gateway_with_responder(app, ready_id, None).await
+}
+
+async fn start_gateway_with_responder(
+    app: Arc<App>,
+    ready_id: &str,
+    mut responder: Option<responder::Responder>,
+) -> (
+    Socket,
+    mpsc::Receiver<Value>,
+    tokio::task::JoinHandle<Result<()>>,
+) {
     let (client, server) = tokio::io::duplex(8192);
     let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
     let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
     let (tx, rx) = mpsc::channel(4);
     let task = tokio::spawn(async move {
-        gateway::drive(&app, &tx, &mut gateway::Session::default(), client).await
+        let result = gateway::drive(
+            &app,
+            &tx,
+            &mut gateway::Session::default(),
+            responder.as_mut(),
+            client,
+        )
+        .await;
+        if let Some(responder) = responder {
+            responder.join().await;
+        }
+        result
     });
     server
         .send(msg(json!({"op":10,"d":{"heartbeat_interval":41250}})))

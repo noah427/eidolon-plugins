@@ -6,6 +6,7 @@ mod gateway;
 mod host;
 mod reads;
 mod relay;
+mod responder;
 #[cfg(test)]
 mod tests;
 mod wait;
@@ -96,11 +97,12 @@ async fn main() -> Result<()> {
         opening: tokio::sync::Mutex::new(()),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8098").await?;
+    let responder = responder::Responder::start(app.clone(), &home, |k| std::env::var_os(k))?;
     if enabled {
         for id in app.bindings.snapshot().into_keys() {
             relay::follow(app.clone(), id);
         }
-        tokio::spawn(gateway::run(app.clone()));
+        tokio::spawn(gateway::run(app.clone(), responder));
     }
     axum::serve(listener, router(app)).await?;
     Ok(())

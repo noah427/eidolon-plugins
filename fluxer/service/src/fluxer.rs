@@ -125,6 +125,16 @@ impl Api {
     }
 
     pub async fn post(&self, thread: &str, text: &str, nonce: Option<&str>) -> Result<String> {
+        let message = self.post_message(thread, text, nonce).await?;
+        Ok(message["id"].as_str().unwrap().to_owned())
+    }
+
+    pub async fn post_message(
+        &self,
+        thread: &str,
+        text: &str,
+        nonce: Option<&str>,
+    ) -> Result<Value> {
         ensure!(
             !text.contains(&self.token),
             "refusing credential in message"
@@ -136,11 +146,11 @@ impl Api {
         let message = self
             .request(&format!("channels/{thread}/messages"), Some(body))
             .await?;
-        message["id"]
-            .as_str()
-            .filter(|s| is_id(s))
-            .map(String::from)
-            .context("no message id returned")
+        ensure!(
+            message["id"].as_str().is_some_and(is_id),
+            "no message id returned"
+        );
+        Ok(message)
     }
 
     fn image_request(&self, thread: &str, id: &str, source: &str) -> Result<RequestBuilder> {

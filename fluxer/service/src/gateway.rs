@@ -1,4 +1,4 @@
-//! One WebSocket feeds independent message waits and the ordered relay queue.
+//! One WebSocket feeds waits, the ordered relay queue and optional chat inboxes.
 use anyhow::{Context, Result, bail, ensure};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -13,7 +13,9 @@ use tokio_tungstenite::{WebSocketStream, connect_async, tungstenite::Message};
 use crate::{
     App,
     fluxer::{FORUM, GUILD},
-    relay, wait,
+    relay,
+    responder::Responder,
+    wait,
 };
 
 #[derive(Default)]
@@ -64,7 +66,13 @@ impl Session {
         json!({"op":2, "d":{"token":token, "properties":{"os":"Linux", "browser":"eidolon-fluxer", "device":"desktop"}}})
     }
 
-    fn dispatch(&mut self, app: &App, tx: &mpsc::Sender<Value>, frame: &mut Value) -> Result<()> {
+    async fn dispatch(
+        &mut self,
+        app: &App,
+        tx: &mpsc::Sender<Value>,
+        responder: Option<&mut Responder>,
+        frame: &mut Value,
+    ) -> Result<()> {
         let seq = frame["s"].as_u64().context("missing dispatch sequence")?;
         let data = frame["d"].take();
         match frame["t"].as_str() {
@@ -87,18 +95,25 @@ impl Session {
                 status.connected = true;
                 status.error = None;
             }
-            Some("MESSAGE_CREATE") if self.id.is_some() && data["guild_id"] == GUILD => {
-                // Never use the read feed's dedupe or filters to gate operator delivery.
-                app.gateway.lock().unwrap().feed.push(&data);
-                if relay::eligible(&data)
-                    && app
-                        .bindings
-                        .active(data["channel_id"].as_str().unwrap())
-                        .is_ok()
-                {
-                    // On overload, resume BEFORE this event rather than ack it.
-                    tx.try_send(data)
-                        .map_err(|_| anyhow::anyhow!("relay queue full"))?;
+            Some("MESSAGE_CREATE") if self.id.is_some() => {
+                if let Some(responder) = responder {
+                    // Commit before advancing the resume sequence, not after
+                    // a model turn. Never put a DM in the guild read feed.
+                    responder.record(&data).await?;
+                }
+                if data["guild_id"] == GUILD {
+                    // Never use the read feed's dedupe or filters to gate operator delivery.
+                    app.gateway.lock().unwrap().feed.push(&data);
+                    if relay::eligible(&data)
+                        && app
+                            .bindings
+                            .active(data["channel_id"].as_str().unwrap())
+                            .is_ok()
+                    {
+                        // On overload, resume BEFORE this event rather than ack it.
+                        tx.try_send(data)
+                            .map_err(|_| anyhow::anyhow!("relay queue full"))?;
+                    }
                 }
             }
             Some("THREAD_DELETE")
@@ -122,7 +137,7 @@ impl Session {
     }
 }
 
-pub async fn run(app: Arc<App>) {
+pub async fn run(app: Arc<App>, mut responder: Option<Responder>) {
     let (tx, rx) = mpsc::channel(64);
     tokio::spawn(relay::inbound(app.clone(), rx));
     let mut session = Session::default();
@@ -134,7 +149,7 @@ pub async fn run(app: Arc<App>) {
                 .await
                 .context("gateway connect timed out")?
                 .context("gateway connect failed")?;
-            drive(&app, &tx, &mut session, ws).await
+            drive(&app, &tx, &mut session, responder.as_mut(), ws).await
         }
         .await;
         if session.id.is_some() {
@@ -175,6 +190,7 @@ pub async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
     app: &App,
     tx: &mpsc::Sender<Value>,
     session: &mut Session,
+    mut responder: Option<&mut Responder>,
     mut ws: WebSocketStream<S>,
 ) -> Result<()> {
     let hello = timeout(Duration::from_secs(15), ws.next())
@@ -215,7 +231,9 @@ pub async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
                 serde_json::from_slice(&msg.into_data()).context("invalid gateway JSON")?;
             match frame["op"].as_u64() {
                 Some(0) => {
-                    session.dispatch(app, tx, &mut frame)?;
+                    session
+                        .dispatch(app, tx, responder.as_deref_mut(), &mut frame)
+                        .await?;
                     continue;
                 }
                 Some(1) => {} // The server wants an immediate heartbeat.

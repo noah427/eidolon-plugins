@@ -122,6 +122,61 @@ For a **REST-only** reader, start with `EIDOLON_FLUXER_GATEWAY=0` instead
 `fluxer_wait` and all three write tools refuse. Stop the running service with
 `eidolon plugins service stop fluxer` before switching modes.
 
+## Responding in channels
+
+The responder is **off by default**. Set both `EIDOLON_FLUXER_GATEWAY=1`
+**and** `EIDOLON_FLUXER_RESPOND=1` in the service environment to enable it.
+This is separate from the operator-only forum relay: **any human** can wake
+this bot with a DM, an explicit mention in a guild text channel, or a reply
+whose referenced message identifies the bot as its author. The bot ID comes
+from the token, not a name or a substring in the text. Other human messages
+in the configured guild's text channels are saved as context but never wake
+a session. Bots, webhooks, crossposts, group DMs, threads and other message
+types besides ordinary messages and replies are ignored by the responder.
+
+Each wake sends the recent backlog through that message as untrusted JSON
+lines, oldest first, to `eidolon run` or `eidolon resume`. **Both use
+`--yolo`**: don't give this account tools, files or credentials it's not safe
+for untrusted chat to influence. Use a dedicated user with a restricted
+Eidolon configuration and policy. The service posts trimmed successful
+stdout to the same channel with mentions disabled, in chunks of at most
+2,000 UTF-16 units. Empty or failed turns aren't posted. Each channel runs
+in order, with at most one model process across channels.
+
+| Environment variable | Meaning when enabled |
+|---|---|
+| `EIDOLON_FLUXER_STATE` | Private directory (0700), default `$HOME/.local/share/eidolon-fluxer`. The `identity` file binds it to one bot and guild. |
+| `EIDOLON_FLUXER_EIDOLON` | CLI executable, default `eidolon` on `PATH`. |
+| `EIDOLON_FLUXER_CWD` | New session's `--cwd` (default: service working directory). |
+| `EIDOLON_FLUXER_SPINE` | Optional path for `--system-append` on new sessions. |
+| `EIDOLON_FLUXER_PERSONA` | Optional `--persona` name **instead of** a spine, on new sessions. |
+| `EIDOLON_FLUXER_MODEL` | Optional `--model` on new sessions; otherwise use the configured default. |
+| `EIDOLON_FLUXER_GUILD` | Guild ID for the responder only; default `1588078072110776320`. Does not retarget the forum relay, reads or waits. |
+| `EIDOLON_FLUXER_TURN_TIMEOUT_S` | Positive integer seconds per turn, default `600`. |
+
+Under the state directory, `<channel-id>/` is that session's `XDG_DATA_HOME`.
+It contains `eidolon/sessions/*.eid`, **`transcript.jsonl` (0600), including
+channel and DM chat text on disk**, and `progress.json` (wake boundary and
+pending reply). The transcript is not truncated when the prompt is bounded.
+Protect the whole tree; uninstalling doesn't erase it. Restarting drains
+saved wakes and retries unconfirmed chunks with stable nonces, not a fresh
+model call. Expired uncertain sends are skipped rather than risking duplicate
+posts. Gateway resume can replay recent messages, but there is no history
+backfill for gaps beyond its replay window.
+
+Example for `Sir_Knight` (live use, **not** an installation or verification
+step). Have the unit set `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and
+`PATH` for the dedicated user, with the bot key at
+`$HOME/.config/eidolon/secrets/fluxer-meli-bot.key` as above. Supply a working
+Eidolon provider configuration and adjust the work and spine paths:
+
+```bash
+EIDOLON_FLUXER_GATEWAY=1 EIDOLON_FLUXER_RESPOND=1 \
+  EIDOLON_FLUXER_CWD="$HOME/work" \
+  EIDOLON_FLUXER_SPINE="$HOME/gate/spine.md" \
+  eidolon-fluxer
+```
+
 ## Verify
 
 These checks do not post, bind a session or display chat history:
