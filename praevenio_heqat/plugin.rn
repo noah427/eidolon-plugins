@@ -1,0 +1,13 @@
+pub fn manifest() {
+    #{
+        name: "praevenio_heqat",
+        version: "0.1.0",
+        description: "Offer the channels of the Praevenio seat on heqat to the Eidolon roster as plugin peers. The service answers the host's same-user peer socket by forwarding to the remote door over HTTPS with a bearer token: conversation keys are the far side's stable ids, state is the door's own claim, and a send is deliver-and-wake on the remote waker. Nothing here holds a transcript, wakes a turn itself, or claims a receipt.",
+        service: #{
+            command: "eidolon-praevenio",
+            args: ["--plugin", "praevenio_heqat"],
+        },
+        peer_sources: ["fluxer"],
+        public_peers: ["fluxer"],
+    }
+}

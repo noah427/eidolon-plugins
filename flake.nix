@@ -21,6 +21,7 @@
         claude = pkgs.callPackage ./claude/package.nix { };
         godot = pkgs.callPackage ./godot/package.nix { };
         fluxer = pkgs.callPackage ./fluxer/package.nix { };
+        praevenio_relay = pkgs.callPackage ./praevenio_relay/package.nix { };
         default = browser;
       });
 
