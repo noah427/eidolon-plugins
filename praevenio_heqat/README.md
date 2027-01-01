@@ -7,10 +7,9 @@ socket on this machine and forwards to the remote Praevenio door over HTTPS
 with a bearer token. The far side owns the waker and the conversation; what
 the relay returns is that door's claims, never a receipt.
 
-One plugin per remote box: a relay for the Pi would be `praevenio_pi` (same
-service binary, its own `--plugin` name, URL and token), giving
-`plugin:praevenio_pi:fluxer/<key>`. The Praevenio source key stays the seat's
-name (`fluxer`) on both boxes.
+One plugin per remote box: this is heqat's, alongside `praevenio_pi` (same
+service binary, its own `--plugin` name, URL and token). The source key stays
+the seat's name, `fluxer`, on both boxes.
 
 ## What it offers
 
@@ -71,16 +70,16 @@ test "$(stat -c %a "$token")" = 600
 
 ## Install
 
-Put the service on `PATH`. With Nix:
+The relay binary is shared with `praevenio_pi`. With Nix:
 
 ```bash
-nix profile install .#praevenio_heqat
+nix profile install .#praevenio_relay
 ```
 
 Without Nix:
 
 ```bash
-cargo install --locked --path praevenio_heqat/service
+cargo install --locked --path praevenio_relay/service
 ```
 
 Install the plugin from this repository:
