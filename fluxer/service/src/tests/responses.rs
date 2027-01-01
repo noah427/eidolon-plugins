@@ -577,3 +577,41 @@ async fn a_slow_turn_does_not_block_heartbeat_or_a_sequence_acknowledged_mid_tur
     assert_eq!(wire[1]["body"]["nonce"], "4-0");
     assert_eq!(wire[1]["body"]["content"], "settled");
 }
+
+#[test]
+fn a_lock_still_held_by_an_inherited_dup_is_waited_for_and_a_held_one_refuses() {
+    use crate::responder::acquire_lock;
+    use std::fs::{self, File, TryLockError};
+    use std::os::unix::fs::DirBuilderExt;
+    use std::time::Duration;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("state");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&path)
+        .unwrap();
+    let held = File::open(&path).unwrap();
+    acquire_lock(&held).unwrap();
+    // A forked child holds a duplicate of the same open file description until
+    // it execs: the lock outlives the File that took it by that much.
+    let dup = held.try_clone().unwrap();
+    drop(held);
+    let freed = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        drop(dup);
+    });
+    acquire_lock(&File::open(&path).unwrap()).unwrap();
+    freed.join().unwrap();
+
+    // Held and not let go: refused once the wait is over.
+    let held = File::open(&path).unwrap();
+    acquire_lock(&held).unwrap();
+    let dup = held.try_clone().unwrap();
+    drop(held);
+    assert!(matches!(
+        acquire_lock(&File::open(&path).unwrap()),
+        Err(TryLockError::WouldBlock)
+    ));
+    drop(dup);
+}

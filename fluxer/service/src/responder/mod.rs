@@ -6,7 +6,7 @@ mod store;
 use std::{
     collections::HashMap,
     ffi::OsString,
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
@@ -159,7 +159,8 @@ impl Responder {
         let agent = Agent::configured(get)?;
         private_dir(&root)?;
         let lock = File::open(&root)?;
-        lock.try_lock().context("responder state already in use")?;
+        acquire_lock(&lock)
+            .with_context(|| format!("responder state already in use: {}", root.display()))?;
         // Never drain another bot's DMs or another guild's pending replies
         // if an operator changes the token or guild but reuses the state.
         let owner = root.join("identity");
@@ -360,5 +361,29 @@ impl Runner {
             }
         }
         unreachable!()
+    }
+}
+
+/// Takes the state directory's exclusive lock, waiting out a short transient.
+///
+/// The lock is `flock(2)` on the directory's open file description. A child
+/// forked from this process inherits every open descriptor until it execs
+/// (they are close-on-exec, but the fork comes first), so while any child is
+/// between fork and exec a description a `File` took the lock on can still
+/// hold it after the `File` was dropped — which is what a restart in the same
+/// process (the tests) does while other threads are spawning fake CLIs. A
+/// genuine second responder keeps the lock held; a forked child lets it go in
+/// milliseconds, so wait briefly before calling the directory in use.
+pub(crate) fn acquire_lock(lock: &File) -> std::result::Result<(), TryLockError> {
+    const WAIT: Duration = Duration::from_millis(250);
+    let start = std::time::Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) if start.elapsed() < WAIT => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
