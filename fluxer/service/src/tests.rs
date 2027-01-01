@@ -1,5 +1,6 @@
 //! No network account, live journal or registered session is used here.
 mod commands;
+mod peers;
 mod responses;
 mod threads;
 

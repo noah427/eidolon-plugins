@@ -5,6 +5,7 @@ mod commands;
 mod fluxer;
 mod gateway;
 mod host;
+mod peers;
 mod reads;
 mod relay;
 mod responder;
@@ -105,6 +106,7 @@ async fn main() -> Result<()> {
         }
         tokio::spawn(gateway::run(app.clone(), responder));
     }
+    peers::start(app.clone(), peers::socket_path())?;
     axum::serve(listener, router(app)).await?;
     Ok(())
 }

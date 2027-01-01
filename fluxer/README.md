@@ -125,6 +125,56 @@ the normal 2,000 UTF-16 unit limit and disable mentions. A failed post retries
 the same chunk with the same nonce, not the command. Raw CLI diagnostics
 stay off the public thread.
 
+## Peers
+
+The manifest declares one **peer source**, `threads`: every verified bound
+thread is offered to the Eidolon roster as a peer address
+`plugin:fluxer:threads/<thread-id>`, keyed by the thread's own Fluxer ID (so
+the address survives list order, restarts and rebinding). An offer is not a
+local session: `plugin:` addresses never resolve to a local log, door or
+channel, and the row's `label` and `state` are the plugin's claims, not harness
+facts. `state` is `background` while the binding is verified (a waker exists:
+this service) and `unreachable` otherwise, which the host prints as a
+`peer_hole` instead of inventing a row. No peer questions are advertised.
+
+The source is a separate vouch from tool trust, and every destination in
+`threads` is **public** — anyone in the thread can read it — so each thread is
+approved once by its address, never per message:
+
+```bash
+eidolon plugins trust fluxer @peers
+eidolon plugins trust fluxer plugin:fluxer:threads/<thread-id>
+```
+
+A send to `plugin:fluxer:threads/<thread-id>` is **deliver and wake**: the text
+is posted into the thread under the bridge's bot account with a
+`[Eidolon peer <session>]` prefix — never through the thread's webhook label,
+so a peer's message does not read as the bound session's own words — and the
+bound session is woken with `eidolon send --from fluxer --wake --json <id> -`
+as a non-operator peer message. The sender has no wake switch; the host asks
+the plugin to wake and bounds the spend (four sends a minute per source by
+default; `[peers] sends_per_minute` in the host config).
+The reply reports `queued` (the message is in the thread) and `wake` (the wake
+was requested and the CLI did not refuse it) as claims only; neither is a
+delivery receipt. `fluxer_post` still sends a message as the session itself.
+
+The service answers on a same-user Unix socket at
+`$XDG_RUNTIME_DIR/eidolon/.plugin-fluxer.sock` (0600; the harness also checks
+the listener is the approved `eidolon-fluxer` executable, so re-run
+`eidolon plugins service approve fluxer` after updating the service). One
+newline-delimited JSON request and one reply per connection:
+
+```json
+{"op":"peers","source":"threads"}
+[{"id":"<thread-id>","label":"<binding label>","state":"background"}]
+{"op":"send","source":"threads","peer":"<thread-id>","session":"<sender stem or null>","text":"hello","wake":true}
+{"queued":true,"wake":true}
+```
+
+A closed or unverified thread is refused rather than offered. A refusal is
+`{"queued":false,"error":"…"}`, and a message containing the bot token is
+refused before anything is posted.
+
 ## Prerequisites
 
 Run from the root of this checkout on Linux, with Nix flakes or a Rust toolchain
@@ -191,7 +241,17 @@ for v in status threads channels history search wait open_thread bind_thread pos
   eidolon plugins grant "fluxer_$v" "file:$HOME/.config/eidolon/secrets/fluxer-meli-bot.key" || exit 1
 done
 eidolon plugins service approve fluxer
+# Peers (optional): offer bound threads to the roster as plugin:fluxer:threads/<id>
+eidolon plugins trust fluxer @peers
+# then approve each public destination once, by the address `peers` prints:
+eidolon plugins trust fluxer plugin:fluxer:threads/<thread-id>
 ```
+
+Editing `plugin.rn` changes its hash: the `@peers` vouch and every destination
+vouch pin the manifest that offered them, so they ask again (tool vouches and
+grants pin the tool scripts and stand). The service approval must be made
+again once after this update, because the peer socket checks the listening
+executable and only an approval made on a harness that records it names one.
 
 On the **host**, opt in to the session bridge at each start:
 
