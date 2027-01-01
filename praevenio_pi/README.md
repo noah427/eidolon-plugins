@@ -7,7 +7,7 @@ socket on this machine and forwards to the Pi's door over HTTPS through its
 tunnel with a bearer token. The far side owns the waker and the conversation; what
 the relay returns is that door's claims, never a receipt.
 
-One plugin per remote box: this is the Pi's, alongside `praevenio_pi` (same
+One plugin per remote box: this is the Pi's, alongside `praevenio_heqat` (same
 service binary, its own `--plugin` name, URL and token). The source key stays
 the seat's name, `fluxer`, on both boxes.
 
@@ -71,7 +71,7 @@ test "$(stat -c %a "$token")" = 600
 
 ## Install
 
-The relay binary is shared with `praevenio_pi`. With Nix:
+The relay binary is shared with `praevenio_heqat`. With Nix:
 
 ```bash
 nix profile install .#praevenio_relay
