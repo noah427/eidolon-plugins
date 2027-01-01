@@ -245,7 +245,6 @@ posted or the turn fails. A failed typing request doesn't interrupt the turn.
 | `EIDOLON_FLUXER_PERSONA` | Optional `--persona` name **instead of** a spine, on new sessions. |
 | `EIDOLON_FLUXER_MODEL` | Optional `--model` on new sessions; otherwise use the configured default. |
 | `EIDOLON_FLUXER_GUILD` | Guild ID for the responder only; default `1588078072110776320`. Does not retarget thread bindings, reads or waits. |
-| `EIDOLON_FLUXER_TURN_TIMEOUT_S` | Positive integer seconds per turn, default `600`. |
 | `EIDOLON_FLUXER_TYPING_INTERVAL_S` | Integer seconds between typing indicators, default `8`. Set `0` to disable them. |
 | `EIDOLON_FLUXER_BACKLOG` | Maximum new chat lines per wake prompt, including the wake itself (default `40`). Set `0` for the wake alone. |
 

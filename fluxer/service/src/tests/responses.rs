@@ -88,7 +88,6 @@ async fn responder_requires_both_switches_and_otherwise_ignores_config() {
     );
     for bad in [
         vec![("RESPOND", "yes")],
-        vec![("RESPOND", "1"), ("TURN_TIMEOUT_S", "0")],
         vec![("RESPOND", "1"), ("TYPING_INTERVAL_S", "-1")],
         vec![("RESPOND", "1"), ("BACKLOG", "-1")],
         vec![("RESPOND", "1"), ("PERSONA", "x"), ("SPINE", "y")],
@@ -517,15 +516,20 @@ async fn typing_refreshes_during_a_slow_turn_despite_failure_and_stops_after_pos
 }
 
 #[tokio::test]
-async fn slow_turn_does_not_block_heartbeat_or_later_wakes_in_configured_guild() {
-    let f = Fixture::with_bot(true, KNIGHT, vec![reply(json!({"id":"91"}))]).await;
-    fs::write(f.root.path().join("slow"), "").unwrap();
+async fn a_slow_turn_does_not_block_heartbeat_or_a_sequence_acknowledged_mid_turn() {
+    let f = Fixture::with_bot(
+        true,
+        KNIGHT,
+        vec![reply(json!({"id":"91"})), reply(json!({"id":"92"}))],
+    )
+    .await;
+    let hold = f.root.path().join("hold");
+    fs::write(&hold, "").unwrap();
     fs::write(f.root.path().join("reply"), "settled").unwrap();
     let responder = f
         .respond(&[
             ("RESPOND", "1"),
             ("GUILD", "999"),
-            ("TURN_TIMEOUT_S", "2"),
             ("TYPING_INTERVAL_S", "0"),
         ])
         .unwrap();
@@ -553,8 +557,12 @@ async fn slow_turn_does_not_block_heartbeat_or_later_wakes_in_configured_guild()
     assert_eq!(rows[0]["id"], "3");
     assert_eq!(rows[1]["id"], "4");
     server.send(msg(json!({"op":7}))).await.unwrap();
+    // The first turn is still in flight (no wall-clock cap kills it); it
+    // settles when its work does, and the queued wake follows on resume.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    fs::remove_file(&hold).unwrap();
     assert!(
-        timeout(Duration::from_secs(6), task)
+        timeout(Duration::from_secs(10), task)
             .await
             .unwrap()
             .unwrap()
@@ -563,7 +571,9 @@ async fn slow_turn_does_not_block_heartbeat_or_later_wakes_in_configured_guild()
     assert_eq!(f.file("turns"), "run\nresume\n");
     assert!(f.respond(&[("RESPOND", "1")]).is_err()); // can't reuse state across guilds
     let wire = f.calls.lock().unwrap();
-    assert_eq!(wire.len(), 1);
-    assert_eq!(wire[0]["body"]["nonce"], "4-0");
+    assert_eq!(wire.len(), 2);
+    assert_eq!(wire[0]["body"]["nonce"], "3-0");
     assert_eq!(wire[0]["body"]["content"], "settled");
+    assert_eq!(wire[1]["body"]["nonce"], "4-0");
+    assert_eq!(wire[1]["body"]["content"], "settled");
 }

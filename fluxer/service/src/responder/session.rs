@@ -4,11 +4,10 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
-use tokio::{fs, process::Command, time::timeout};
+use tokio::{fs, process::Command};
 
 pub(super) struct Agent {
     cli: OsString,
@@ -16,7 +15,6 @@ pub(super) struct Agent {
     spine: Option<OsString>,
     persona: Option<OsString>,
     model: Option<OsString>,
-    timeout: Duration,
 }
 
 impl Agent {
@@ -27,19 +25,12 @@ impl Agent {
             spine.is_none() || persona.is_none(),
             "choose EIDOLON_FLUXER_SPINE or EIDOLON_FLUXER_PERSONA"
         );
-        let seconds = get("EIDOLON_FLUXER_TURN_TIMEOUT_S").unwrap_or_else(|| "600".into());
-        let seconds = seconds
-            .to_str()
-            .and_then(|s| s.parse().ok())
-            .filter(|&n| n > 0)
-            .context("EIDOLON_FLUXER_TURN_TIMEOUT_S must be a positive integer")?;
         Ok(Self {
             cli: get("EIDOLON_FLUXER_EIDOLON").unwrap_or_else(|| "eidolon".into()),
             cwd: get("EIDOLON_FLUXER_CWD"),
             model: get("EIDOLON_FLUXER_MODEL"),
             spine,
             persona,
-            timeout: Duration::from_secs(seconds),
         })
     }
 
@@ -67,10 +58,9 @@ impl Agent {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let out = timeout(self.timeout, cmd.output())
-            .await
-            .context("eidolon turn timed out")?
-            .context("cannot launch eidolon")?;
+        // No wall-clock cap: a turn the session keeps working on is not a
+        // fault, and the child exits when the turn ends.
+        let out = cmd.output().await.context("cannot launch eidolon")?;
         ensure!(out.status.success(), "eidolon turn failed");
         let text = std::str::from_utf8(&out.stdout)?.trim();
         ensure!(!text.is_empty(), "empty reply");
