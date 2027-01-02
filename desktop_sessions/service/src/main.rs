@@ -63,16 +63,39 @@ fn plugin_name() -> Result<String> {
 /// `~/.config/eidolon/secrets/desktop-sessions.key`). `DESKTOP_SESSIONS_SOURCE`
 /// — the source key (default `sessions`, the one the manifest declares).
 fn config() -> Result<Door> {
-    let raw = std::env::var("DESKTOP_SESSIONS_URL")
-        .context("DESKTOP_SESSIONS_URL is not set (the desktop LAN door's base URL)")?;
+    let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
+    // Environment first; then a small JSON file in the config directory
+    // (`$XDG_CONFIG_HOME/eidolon/desktop_sessions.json`, or under `~/.config`).
+    // A service started from a host that scrubs the environment — the Pi's
+    // hestia tick — has nowhere else to read its settings.
+    let file = std::env::var_os("DESKTOP_SESSIONS_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"))
+                .join("eidolon")
+                .join("desktop_sessions.json")
+        });
+    let from_file: serde_json::Value = std::fs::read(&file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let pick = |env: &str, key: &str| -> Option<String> {
+        std::env::var(env)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| from_file.get(key).and_then(|v| v.as_str()).map(str::to_owned))
+    };
+    let raw = pick("DESKTOP_SESSIONS_URL", "url")
+        .context("DESKTOP_SESSIONS_URL is not set and the config file names no `url`")?;
     let url = reqwest::Url::parse(raw.trim()).context("DESKTOP_SESSIONS_URL is not an absolute URL")?;
     let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]" | "::1"));
     ensure!(
         url.scheme() == "https" || (url.scheme() == "http" && loopback),
         "DESKTOP_SESSIONS_URL must be https (http is allowed only for a loopback door)"
     );
-    let pin = std::env::var("DESKTOP_SESSIONS_PIN")
-        .ok()
+    let pin = pick("DESKTOP_SESSIONS_PIN", "pin")
         .map(|p| p.trim().to_ascii_lowercase())
         .filter(|p| !p.is_empty());
     if url.scheme() == "https" {
@@ -84,12 +107,11 @@ fn config() -> Result<Door> {
             "DESKTOP_SESSIONS_PIN must be the 64-hex sha256 SPKI pin from the pairing payload"
         );
     }
-    let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
-    let token_file = std::env::var_os("DESKTOP_SESSIONS_TOKEN_FILE")
+    let token_file = pick("DESKTOP_SESSIONS_TOKEN_FILE", "token_file")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".config/eidolon/secrets/desktop-sessions.key"));
     let token = token(&token_file)?;
-    let source = std::env::var("DESKTOP_SESSIONS_SOURCE").unwrap_or_else(|_| "sessions".into());
+    let source = pick("DESKTOP_SESSIONS_SOURCE", "source").unwrap_or_else(|| "sessions".into());
     ensure!(
         valid_key(&source),
         "DESKTOP_SESSIONS_SOURCE must be 1–96 characters of [A-Za-z0-9_-]"

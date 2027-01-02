@@ -30,6 +30,12 @@ what the relay returns is that door's claims, never a receipt.
 | `DESKTOP_SESSIONS_PIN` | The 64-hex sha256 SPKI pin from the pairing payload. Required for `https`. |
 | `DESKTOP_SESSIONS_TOKEN_FILE` | The paired device's credential (0600 regular file, owned by this user). Default `~/.config/eidolon/secrets/desktop-sessions.key`. |
 | `DESKTOP_SESSIONS_SOURCE` | The source key. Default `sessions`. |
+| `DESKTOP_SESSIONS_CONFIG` | Path to a JSON config file. Default `$XDG_CONFIG_HOME/eidolon/desktop_sessions.json` (else `~/.config/...`). |
+
+Environment wins; anything unset falls back to the config file — `{"url": …,
+"pin": …, "token_file": …, "source": …}` — because a service started from a host
+that scrubs its environment (a tick that clears env before running eidolon) has
+nowhere else to read its settings.
 
 ## Pairing (on the desktop, once)
 
