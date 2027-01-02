@@ -22,6 +22,7 @@
         godot = pkgs.callPackage ./godot/package.nix { };
         fluxer = pkgs.callPackage ./fluxer/package.nix { };
         praevenio_relay = pkgs.callPackage ./praevenio_relay/package.nix { };
+        desktop_sessions = pkgs.callPackage ./desktop_sessions/package.nix { };
         default = browser;
       });
 
