@@ -129,8 +129,14 @@ async fn deliver(door: &Arc<Door>, request: &Value) -> Result<Value> {
     ensure!(valid_key(peer), "peer is not a valid session key");
     let text = request["text"].as_str().context("text is required")?;
     ensure!(!text.trim().is_empty(), "a message needs something in it");
+    // The session on **this** machine that is sending, as the host named it in
+    // the request — `session` rides every plugin send for exactly this. It
+    // goes on to the door as `from`, where it is a claim the door can put
+    // beside the device it authenticated and never a fact it checked. Absent
+    // when the host had no sender to name, and then the body is what it was.
+    let from = request["session"].as_str().map(str::trim).filter(|f| !f.is_empty());
     // One attempt, no retry: a refusal is the answer.
-    let reply = door.deliver(peer, text).await?;
+    let reply = door.deliver(peer, text, from).await?;
     ensure!(
         reply.get("queued") == Some(&Value::Bool(true)),
         "desktop door did not queue the message"
@@ -305,7 +311,24 @@ mod tests {
         let calls = w.calls.lock().unwrap();
         assert_eq!(calls.len(), 1, "one attempt, no retry");
         assert_eq!(calls[0]["text"], "the pi has news");
+        assert_eq!(calls[0]["from"], "eidolon-pi", "the sending session rides the body as a claim");
         assert_eq!(w.paths.lock().unwrap().as_slice(), &["1798785295656".to_string()]);
+    }
+
+    /// A send with no sender named sends the body it always sent: the field is
+    /// absent rather than null, so a door that predates it reads the same body.
+    #[tokio::test]
+    async fn a_send_with_no_sender_sends_no_from() {
+        let w = door_at(json!([]), json!({"queued": true, "wake": true}), StatusCode::OK).await;
+        let reply = ask(
+            &w.socket,
+            json!({"op":"send", "source":"sessions", "peer":"1798785295656", "text":"hello"}),
+        )
+        .await;
+        assert_eq!(reply, json!({"queued": true, "wake": true}));
+        let calls = w.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].get("from").is_none(), "no sender, no field: {:?}", calls[0]);
     }
 
     #[tokio::test]
