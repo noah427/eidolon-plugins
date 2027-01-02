@@ -19,8 +19,13 @@ what the relay returns is that door's claims, never a receipt.
   claim (`id`, `label` — the session's name or its title, control characters
   flattened — `state` = `busy`/`idle`). A session whose doorbell does not
   answer is left out: a wake cannot reach it.
-- `send` → `POST /s/{id}/api/peer` `{"text": "…"}`: one attempt, no retry; the
-  reply's `queued`/`wake` come back as the two claims the host reports.
+- `send` → `POST /s/{id}/api/peer` `{"text": "…", "from": "…"}`: one attempt, no
+  retry; the reply's `queued`/`wake` come back as the two claims the host
+  reports. `from` is the sending session on **this** machine, as the host's
+  plugin request named it in `session` — absent when the host named none. The
+  door carries it beside the device it authenticated as a claim, so the far
+  side's transcript can say which session spoke; it is not something either
+  side can check.
 
 ## Environment
 

@@ -223,14 +223,20 @@ impl Door {
 
     /// Wake one exposed session as a remote peer: **one attempt, no retry**.
     /// The reply is the door's own claim: `queued`, and whether the wake was
-    /// accepted.
-    pub async fn deliver(&self, session: &str, text: &str) -> Result<Value> {
+    /// accepted. `from` — the sending session on this machine — rides the
+    /// body when the host named one, so the far side can say who spoke; it is
+    /// a claim the door carries, never something it checks.
+    pub async fn deliver(&self, session: &str, text: &str, from: Option<&str>) -> Result<Value> {
+        let body = match from {
+            Some(from) => json!({ "text": text, "from": from }),
+            None => json!({ "text": text }),
+        };
         let reply: Value = tokio::time::timeout(SEND_WAIT, async {
             let response = self
                 .http
                 .post(format!("{}/s/{session}/api/peer", self.base))
                 .bearer_auth(&self.token)
-                .json(&json!({ "text": text }))
+                .json(&body)
                 .send()
                 .await?;
             let status = response.status();
