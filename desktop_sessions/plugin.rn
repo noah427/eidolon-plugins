@@ -1,0 +1,12 @@
+pub fn manifest() {
+    #{
+        name: "desktop_sessions",
+        version: "0.1.0",
+        description: "Offer the sessions a desktop LAN door has exposed to the roster as plugin peers. The service answers the host's same-user peer socket by asking the desktop door for its exposed roster over pinned TLS with a peer-scoped paired device's credential: session ids are the desktop's own, state is the door's busy/idle claim, and a send is one peer wake into an exposed session. Nothing here holds a transcript, wakes a turn itself, or claims a receipt.",
+        service: #{
+            command: "eidolon-desktop-sessions",
+            args: ["--plugin", "desktop_sessions"],
+        },
+        peer_sources: ["sessions"],
+    }
+}

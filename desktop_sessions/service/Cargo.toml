@@ -1,0 +1,24 @@
+[package]
+name = "eidolon-desktop-sessions"
+version = "0.1.0"
+description = "Offer a desktop LAN door's exposed sessions to the Eidolon roster as plugin peers"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+# The pin: a self-signed host certificate is trusted only when its SPKI hashes
+# to the pin the operator carried in the pairing payload. TLS 1.3 only, like
+# the host.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+ring = "0.17"
+x509-parser = "0.17"
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3"
